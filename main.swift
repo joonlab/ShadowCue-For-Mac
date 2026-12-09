@@ -1,5 +1,7 @@
 import Cocoa
 import Carbon
+import ScreenCaptureKit
+import CoreMedia
 
 // MARK: - Hotkey Configuration
 struct HotkeyConfig {
@@ -181,6 +183,15 @@ struct Settings: Codable, Equatable {
     var mirrorVertical: Bool = false
     /// 프롬프터에서 드래그로 글자를 골라 복사(v1.5). 켜면 창은 ⌘+드래그로 옮긴다.
     var allowTextSelection: Bool = false
+    // 화면(v1.6)
+    /// 메인 화면의 UUID. nil = 맥북 내장 화면.
+    var homeDisplayID: String?
+    /// ShadowCue 창을 메인 화면 안에만 둔다(false = 제한 없음, v1.5 까지의 동작).
+    var pinToHomeDisplay: Bool = true
+    /// 메인 화면을 외장 모니터로 보내는 자체 미러링(ShadowCue 창 제외).
+    var mirrorEnabled: Bool = false
+    /// 미러링 대상 화면 UUID. nil = 메인이 아닌 첫 화면.
+    var mirrorTargetDisplayID: String?
 
     // 대본 라이브러리 창 — 문서가 아니라 UI 상태이므로 library.json 이 아니라 여기에 둔다.
     var libraryWindowFrame: [Double]?
@@ -228,6 +239,10 @@ struct Settings: Codable, Equatable {
         mirrorHorizontal  = value(.mirrorHorizontal, fallback.mirrorHorizontal)
         mirrorVertical    = value(.mirrorVertical, fallback.mirrorVertical)
         allowTextSelection = value(.allowTextSelection, fallback.allowTextSelection)
+        homeDisplayID      = value(.homeDisplayID, fallback.homeDisplayID)
+        pinToHomeDisplay   = value(.pinToHomeDisplay, fallback.pinToHomeDisplay)
+        mirrorEnabled      = value(.mirrorEnabled, fallback.mirrorEnabled)
+        mirrorTargetDisplayID = value(.mirrorTargetDisplayID, fallback.mirrorTargetDisplayID)
         libraryWindowFrame       = value(.libraryWindowFrame, fallback.libraryWindowFrame)
         librarySidebarWidth      = value(.librarySidebarWidth, fallback.librarySidebarWidth)
         libraryExpandedFolderIDs = value(.libraryExpandedFolderIDs, fallback.libraryExpandedFolderIDs)
@@ -1644,6 +1659,8 @@ enum StealthGuard {
 
     static func hide(_ window: NSWindow) {
         guard window.identifier != probeControlID, window.sharingType != .none else { return }
+        // 자체 미러링 창은 ShadowCue 창을 뺀 메인 화면 그림만 담는다. 외장 화면을 공유할 때 보여야 한다.
+        if #available(macOS 12.3, *), window.identifier == ScreenMirror.windowID { return }
         window.sharingType = .none
     }
 
@@ -1656,6 +1673,376 @@ enum StealthGuard {
         observers.append(center.addObserver(forName: NSWindow.didUpdateNotification, object: nil, queue: .main) { note in
             if let window = note.object as? NSWindow { hide(window) }
         })
+    }
+}
+
+// MARK: - 화면(디스플레이) 관리 (v1.6)
+
+/// 연결된 화면 목록과 "메인 화면" 판정.
+///
+/// 화면은 `CGDirectDisplayID` 가 아니라 **UUID 문자열**로 저장한다. 디스플레이 ID 는 재부팅·재연결마다
+/// 바뀔 수 있어, 저장해 두면 다음 날 엉뚱한 모니터를 가리킨다.
+enum DisplayRoster {
+    struct Info {
+        let id: CGDirectDisplayID
+        let uuid: String
+        let name: String
+        let isBuiltin: Bool
+        let screen: NSScreen
+    }
+
+    static func displayID(of screen: NSScreen) -> CGDirectDisplayID? {
+        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+    }
+
+    static func uuid(of id: CGDirectDisplayID) -> String? {
+        guard let cf = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() else { return nil }
+        return CFUUIDCreateString(nil, cf) as String?
+    }
+
+    static func all() -> [Info] {
+        NSScreen.screens.compactMap { screen in
+            guard let id = displayID(of: screen) else { return nil }
+            let builtin = CGDisplayIsBuiltin(id) != 0
+            let name: String
+            if #available(macOS 10.15, *) { name = screen.localizedName } else { name = builtin ? "내장 디스플레이" : "디스플레이 \(id)" }
+            return Info(id: id, uuid: uuid(of: id) ?? "\(id)", name: name, isBuiltin: builtin, screen: screen)
+        }
+    }
+
+    /// 설정의 메인 화면. 저장된 화면이 지금 없으면 내장 화면, 그것도 없으면(뚜껑 닫고 외장만 쓰는 경우) 첫 화면.
+    static func homeInfo(_ settings: Settings = SettingsStore.shared.settings) -> Info? {
+        let list = all()
+        if let stored = settings.homeDisplayID, let match = list.first(where: { $0.uuid == stored }) { return match }
+        return list.first(where: { $0.isBuiltin }) ?? list.first
+    }
+
+    /// 미러링으로 보낼 화면. 저장된 화면이 있으면 그것(메인과 같으면 무시), 없으면 메인이 아닌 첫 화면.
+    static func mirrorTarget(_ settings: Settings = SettingsStore.shared.settings) -> Info? {
+        guard let home = homeInfo(settings) else { return nil }
+        let others = all().filter { $0.id != home.id }
+        if let stored = settings.mirrorTargetDisplayID, let match = others.first(where: { $0.uuid == stored }) { return match }
+        return others.first
+    }
+
+    /// macOS 디스플레이 설정이 "미러링" 이면 두 화면이 한 장의 그림을 공유한다 — 앱이 한쪽만 다르게 그릴 수 없다.
+    static func isHardwareMirroring() -> Bool {
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return false }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { return false }
+        return ids.prefix(Int(count)).contains { CGDisplayIsInMirrorSet($0) != 0 }
+    }
+
+    /// 창을 다른 화면으로 옮길 때의 새 위치. 창 중심의 상대 위치를 유지하고, 새 화면 안에 완전히 들어오게 한다.
+    static func remap(_ frame: NSRect, from source: NSRect, to target: NSRect) -> NSRect {
+        let width = min(frame.width, target.width)
+        let height = min(frame.height, target.height)
+        let rx = source.width > 0 ? (frame.midX - source.minX) / source.width : 0.5
+        let ry = source.height > 0 ? (frame.midY - source.minY) / source.height : 0.5
+        var x = target.minX + rx * target.width - width / 2
+        var y = target.minY + ry * target.height - height / 2
+        x = min(max(x, target.minX), target.maxX - width)
+        y = min(max(y, target.minY), target.maxY - height)
+        return NSRect(x: x.rounded(), y: y.rounded(), width: width, height: height)
+    }
+}
+
+/// ShadowCue 창(프롬프터·라이브러리·설정)을 메인 화면 안에 붙잡아 둔다.
+///
+/// 외장 모니터·프로젝터는 청중이 보는 화면이다. 창이 실수로 그쪽에 넘어가면 대본이 그대로 노출된다
+/// (녹화 제외는 **녹화·공유에만** 걸리고 실제 모니터 출력에는 걸리지 않는다).
+/// 그래서 끌어서 넘겨도, 모니터를 새로 꽂아도, 창은 메인 화면으로 돌아온다.
+final class DisplayPinner {
+    static let shared = DisplayPinner()
+
+    /// 붙잡을 창 목록. 창이 나중에 생기거나 바뀌어도 따라가도록 클로저로 받는다.
+    var windowsProvider: () -> [NSWindow] = { [] }
+    /// 사용자가 창을 넘기려다 돌려보냈을 때 알림(프롬프터 토스트).
+    var onSnapBack: ((String) -> Void)?
+
+    private var observers: [Any] = []
+    private var pending: DispatchWorkItem?
+
+    func install() {
+        guard observers.isEmpty else { return }
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                            object: nil, queue: .main) { [weak self] _ in
+            self?.enforceSoon(reason: .screensChanged)
+        })
+        observers.append(center.addObserver(forName: NSWindow.didMoveNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self, let window = note.object as? NSWindow,
+                  self.windowsProvider().contains(where: { $0 === window }) else { return }
+            self.enforceSoon(reason: .userMoved)
+        })
+        observers.append(NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.enforceSoon(reason: .screensChanged)
+        })
+    }
+
+    enum Reason { case userMoved, screensChanged, settingChanged, shown }
+
+    /// 끌기 도중에는 건드리지 않는다 — 마우스를 놓은 뒤 한 번만 판정한다.
+    func enforceSoon(reason: Reason) {
+        pending?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if reason == .userMoved, NSEvent.pressedMouseButtons != 0 {
+                self.enforceSoon(reason: reason)
+                return
+            }
+            self.enforce(reason: reason)
+        }
+        pending = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + (reason == .userMoved ? 0.35 : 0.5), execute: work)
+        if reason == .screensChanged || reason == .settingChanged {
+            if #available(macOS 12.3, *) { ScreenMirror.shared.reconcileSoon() }
+        }
+    }
+
+    /// 메인 화면 밖에 있는 창을 메인 화면으로 옮긴다. 옮긴 창 수를 돌려준다.
+    @discardableResult
+    func enforce(reason: Reason) -> Int {
+        let settings = SettingsStore.shared.settings
+        guard settings.pinToHomeDisplay, let home = DisplayRoster.homeInfo(settings) else { return 0 }
+        var moved = 0
+        for window in windowsProvider() where window.isVisible {
+            guard let current = window.screen,
+                  let currentID = DisplayRoster.displayID(of: current),
+                  currentID != home.id || !home.screen.visibleFrame.intersects(window.frame) else { continue }
+            let target = DisplayRoster.remap(window.frame, from: current.visibleFrame, to: home.screen.visibleFrame)
+            window.setFrame(target, display: true, animate: false)
+            moved += 1
+        }
+        if moved > 0, reason == .userMoved {
+            onSnapBack?("메인 화면(\(home.name)) 밖으로는 옮기지 않습니다 — 설정에서 바꿀 수 있습니다")
+        }
+        return moved
+    }
+}
+
+// MARK: - 자체 미러링 (v1.6)
+
+/// 메인 화면을 ScreenCaptureKit 으로 찍어 외장 모니터에 전체 화면으로 띄운다. **ShadowCue 창은 캡처에서 뺀다.**
+///
+/// macOS 의 진짜 "미러링" 은 두 화면이 같은 그림 한 장을 쓰므로 한 창만 한쪽에서 뺄 수 없다.
+/// 디스플레이를 "확장" 으로 두고 이 기능을 켜면, 외장에는 프롬프터가 없는 메인 화면이 나온다.
+///
+/// **ShadowCue 창이 빠지는 근거는 sharingType = .none 이다**(모든 창에 StealthGuard 가 건다).
+/// 필터의 `excludingApplications` 도 넣었지만 2026-12-10 실측에서 이 앱은 SCShareableContent 의
+/// 앱 목록에 아예 없어(`mine=[]`) 아무것도 빼지 못했다 — 녹화 제외를 끈 창은 미러에 그대로 찍혔고,
+/// 녹화 제외를 켠 창은 빠졌다(`--mirror-probe`). 그러니 앱 제외는 보조일 뿐, 창마다 sharingType 이 걸려야 한다.
+@available(macOS 12.3, *)
+final class ScreenMirror: NSObject, SCStreamOutput, SCStreamDelegate {
+    static let shared = ScreenMirror()
+    static let windowID = NSUserInterfaceItemIdentifier("ShadowCueMirrorWindow")
+
+    enum State: Equatable {
+        case off
+        case noExternal
+        case hardwareMirroring
+        case needsPermission
+        case starting
+        case running(String)
+        case failed(String)
+
+        var message: String {
+            switch self {
+            case .off: return "꺼짐"
+            case .noExternal: return "보낼 외장 모니터가 없습니다 — 꽂으면 자동으로 시작합니다"
+            case .hardwareMirroring:
+                return "디스플레이가 '미러링' 입니다. 시스템 설정 › 디스플레이에서 '확장' 으로 바꿔 주세요"
+            case .needsPermission: return "화면 기록 권한이 필요합니다 — 시스템 설정 › 개인정보 보호 › 화면 기록"
+            case .starting: return "시작하는 중…"
+            case .running(let name): return "미러링 중 → \(name) (ShadowCue 창 제외, 초당 30프레임)"
+            case .failed(let why): return "멈춤: \(why)"
+            }
+        }
+    }
+
+    private(set) var state: State = .off {
+        didSet { if state != oldValue { onStateChange?(state) } }
+    }
+    var onStateChange: ((State) -> Void)?
+
+    private var stream: SCStream?
+    private var window: NSWindow?
+    private var imageLayer: CALayer?
+    private var runningPair: (home: CGDirectDisplayID, target: CGDirectDisplayID)?
+    private let queue = DispatchQueue(label: "shadowcue.mirror", qos: .userInteractive)
+    private var pending: DispatchWorkItem?
+    private var retries = 0
+    private(set) var framesReceived = 0
+
+    func reconcileSoon() {
+        pending?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.reconcile() }
+        pending = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+    }
+
+    /// 설정·연결 상태에 맞게 켜고 끈다. 같은 화면 쌍으로 이미 돌고 있으면 아무것도 하지 않는다.
+    func reconcile() {
+        let settings = SettingsStore.shared.settings
+        guard settings.mirrorEnabled else { stop(); state = .off; return }
+        if DisplayRoster.isHardwareMirroring() { stop(); state = .hardwareMirroring; return }
+        guard let home = DisplayRoster.homeInfo(settings), let target = DisplayRoster.mirrorTarget(settings) else {
+            stop(); state = .noExternal; return
+        }
+        if let pair = runningPair, pair.home == home.id, pair.target == target.id, stream != nil { return }
+        stop()
+        guard CGPreflightScreenCaptureAccess() else {
+            CGRequestScreenCaptureAccess()
+            state = .needsPermission
+            return
+        }
+        start(home: home, target: target)
+    }
+
+    /// 셀프 점검용 — 창 없이 캡처만 돌려 프레임을 받는다(`--mirror-probe`).
+    func startProbe(home: DisplayRoster.Info) {
+        stop()
+        start(home: home, target: nil)
+    }
+
+    private func start(home: DisplayRoster.Info, target: DisplayRoster.Info?) {
+        state = .starting
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard let content else {
+                    self.state = error == nil ? .failed("화면 목록을 읽지 못함") : .needsPermission
+                    return
+                }
+                guard let display = content.displays.first(where: { $0.displayID == home.id }) else {
+                    self.state = .failed("메인 화면을 찾지 못함")
+                    return
+                }
+                let mine = content.applications.filter { $0.processID == getpid() }
+                let filter = SCContentFilter(display: display, excludingApplications: mine, exceptingWindows: [])
+                let config = SCStreamConfiguration()
+                let scale = home.screen.backingScaleFactor
+                config.width = Int(home.screen.frame.width * scale)
+                config.height = Int(home.screen.frame.height * scale)
+                config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+                config.pixelFormat = kCVPixelFormatType_32BGRA
+                config.queueDepth = 3
+                config.showsCursor = true
+
+                if let target { self.makeWindow(on: target.screen) }
+                let stream = SCStream(filter: filter, configuration: config, delegate: self)
+                do {
+                    try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.queue)
+                } catch {
+                    self.teardownWindow()
+                    self.state = .failed(error.localizedDescription)
+                    return
+                }
+                self.stream = stream
+                self.runningPair = (home.id, target?.id ?? home.id)
+                stream.startCapture { [weak self] error in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        if let error {
+                            self.stop()
+                            self.state = CGPreflightScreenCaptureAccess() ? .failed(error.localizedDescription) : .needsPermission
+                        } else {
+                            self.retries = 0
+                            self.state = .running(target?.name ?? "점검")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func makeWindow(on screen: NSScreen) {
+        teardownWindow()
+        let window = NSWindow(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered,
+                              defer: false, screen: screen)
+        window.setFrame(screen.frame, display: false)
+        window.identifier = Self.windowID
+        // 청중 화면 전체를 덮는다(외장 쪽 메뉴바·Dock 포함).
+        window.level = .screenSaver
+        window.backgroundColor = .black
+        window.isOpaque = true
+        window.ignoresMouseEvents = true
+        window.hasShadow = false
+        window.isReleasedWhenClosed = false
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        // 이 창에는 ShadowCue 창이 들어 있지 않으므로 외장 화면을 공유·녹화해도 그대로 보여도 된다.
+        window.sharingType = .readOnly
+
+        let host = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
+        host.wantsLayer = true
+        host.layer?.backgroundColor = NSColor.black.cgColor
+        let image = CALayer()
+        image.frame = host.bounds
+        image.contentsGravity = .resizeAspect
+        image.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        host.layer?.addSublayer(image)
+        window.contentView = host
+        window.orderFrontRegardless()
+        self.window = window
+        self.imageLayer = image
+    }
+
+    private func teardownWindow() {
+        window?.orderOut(nil)
+        window = nil
+        imageLayer = nil
+    }
+
+    func stop() {
+        pending?.cancel()
+        if let stream { stream.stopCapture { _ in } }
+        stream = nil
+        runningPair = nil
+        teardownWindow()
+    }
+
+    // MARK: SCStreamOutput
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, CMSampleBufferIsValid(sampleBuffer),
+              let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
+                as? [[SCStreamFrameInfo: Any]],
+              let rawStatus = attachments.first?[.status] as? Int,
+              SCFrameStatus(rawValue: rawStatus) == .complete,
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
+              let surface = CVPixelBufferGetIOSurface(pixelBuffer)?.takeUnretainedValue() else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.lastSurface = surface
+            self.framesReceived += 1
+            guard let layer = self.imageLayer else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.contents = surface
+            CATransaction.commit()
+        }
+    }
+
+    /// 마지막으로 받은 프레임(점검용).
+    private(set) var lastSurface: IOSurface?
+
+    // MARK: SCStreamDelegate
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.stop()
+            // 잠자기·디스플레이 재구성으로 끊길 수 있다. 몇 번은 알아서 다시 붙는다.
+            if self.retries < 3, SettingsStore.shared.settings.mirrorEnabled {
+                self.retries += 1
+                self.state = .starting
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.reconcile() }
+            } else {
+                self.state = .failed(error.localizedDescription)
+            }
+        }
     }
 }
 
@@ -3635,6 +4022,12 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
     var maxLineWidthValueLabel: NSTextField?
     var targetMinutesField: NSTextField?
     private var editKeyFallback: EditKeyFallback?
+    // 화면(v1.6)
+    var homeDisplayPopup: NSPopUpButton?
+    var mirrorCheckbox: NSButton?
+    var mirrorTargetPopup: NSPopUpButton?
+    var displayStatusLabel: NSTextField?
+    private var screenObserver: Any?
 
     convenience init(prompterController: PrompterWindowController) {
         let window = NSWindow(
@@ -3898,6 +4291,48 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
         contentView.addSubview(selectable)
         yOffset -= 35
 
+        // === 화면 (v1.6) ===
+        let homeLabel = NSTextField(labelWithString: "메인 화면:")
+        homeLabel.frame = NSRect(x: leftMargin, y: yOffset, width: labelWidth, height: 20)
+        contentView.addSubview(homeLabel)
+        let homePopup = NSPopUpButton(frame: NSRect(x: controlX, y: yOffset - 2, width: controlWidth - 5, height: 25))
+        homePopup.target = self
+        homePopup.action = #selector(homeDisplayChanged(_:))
+        contentView.addSubview(homePopup)
+        homeDisplayPopup = homePopup
+        yOffset -= 30
+
+        let mirror = NSButton(checkboxWithTitle: "외장 모니터에 메인 화면 미러링 (ShadowCue 창은 빼고)",
+                              target: self, action: #selector(mirrorToggled(_:)))
+        mirror.frame = NSRect(x: leftMargin, y: yOffset, width: 400, height: 20)
+        contentView.addSubview(mirror)
+        mirrorCheckbox = mirror
+        yOffset -= 30
+
+        let targetLabel2 = NSTextField(labelWithString: "보낼 화면:")
+        targetLabel2.frame = NSRect(x: leftMargin, y: yOffset, width: labelWidth, height: 20)
+        contentView.addSubview(targetLabel2)
+        let targetPopup = NSPopUpButton(frame: NSRect(x: controlX, y: yOffset - 2, width: controlWidth - 5, height: 25))
+        targetPopup.target = self
+        targetPopup.action = #selector(mirrorTargetChanged(_:))
+        contentView.addSubview(targetPopup)
+        mirrorTargetPopup = targetPopup
+        yOffset -= 40
+
+        let status = NSTextField(wrappingLabelWithString: "")
+        status.frame = NSRect(x: leftMargin, y: yOffset, width: 400, height: 32)
+        status.font = NSFont.systemFont(ofSize: 11)
+        status.textColor = .secondaryLabelColor
+        contentView.addSubview(status)
+        displayStatusLabel = status
+        yOffset -= 42
+
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.syncDisplayControls()
+        }
+        syncDisplayControls()
+
         // 목표 시간 -> 속도 역산
         let targetLabel = NSTextField(labelWithString: "목표 시간:")
         targetLabel.frame = NSRect(x: leftMargin, y: yOffset, width: labelWidth, height: 20)
@@ -4114,6 +4549,94 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     @objc func mirrorVerticalToggled(_ sender: NSButton) {
         prompterController?.prompterView.mirrorVertical = (sender.state == .on)
+    }
+
+    // MARK: 화면 (v1.6)
+
+    /// 화면 목록이 바뀌면(모니터를 꽂거나 빼면) 메뉴를 다시 만든다.
+    func syncDisplayControls() {
+        let settings = SettingsStore.shared.settings
+        let displays = DisplayRoster.all()
+
+        if let popup = homeDisplayPopup {
+            popup.removeAllItems()
+            popup.addItem(withTitle: "맥북 내장 화면 (기본)")
+            popup.lastItem?.representedObject = "builtin"
+            for info in displays where !info.isBuiltin {
+                popup.addItem(withTitle: info.name)
+                popup.lastItem?.representedObject = info.uuid
+            }
+            // 저장돼 있지만 지금 연결 안 된 화면도 목록에 남겨, 선택이 조용히 바뀌지 않게 한다.
+            if let stored = settings.homeDisplayID, !displays.contains(where: { $0.uuid == stored }) {
+                popup.addItem(withTitle: "연결 안 된 화면 (지금은 내장 화면 사용)")
+                popup.lastItem?.representedObject = stored
+            }
+            popup.menu?.addItem(.separator())
+            popup.addItem(withTitle: "제한 없음 (어느 화면이든)")
+            popup.lastItem?.representedObject = "unpinned"
+
+            let selected: String = !settings.pinToHomeDisplay ? "unpinned" : (settings.homeDisplayID ?? "builtin")
+            if let item = popup.itemArray.first(where: { ($0.representedObject as? String) == selected }) {
+                popup.select(item)
+            }
+        }
+
+        mirrorCheckbox?.state = settings.mirrorEnabled ? .on : .off
+
+        if let popup = mirrorTargetPopup {
+            popup.removeAllItems()
+            popup.addItem(withTitle: "자동 (메인이 아닌 첫 화면)")
+            popup.lastItem?.representedObject = "auto"
+            let home = DisplayRoster.homeInfo(settings)
+            for info in displays where info.id != home?.id {
+                popup.addItem(withTitle: info.name)
+                popup.lastItem?.representedObject = info.uuid
+            }
+            let selected = settings.mirrorTargetDisplayID ?? "auto"
+            popup.select(popup.itemArray.first(where: { ($0.representedObject as? String) == selected }) ?? popup.itemArray.first)
+            popup.isEnabled = settings.mirrorEnabled
+        }
+
+        var lines: [String] = []
+        if DisplayRoster.isHardwareMirroring() {
+            lines.append("⚠︎ 디스플레이가 '미러링' 입니다. 미러링에선 한 화면에서만 창을 뺄 수 없어 외장에도 대본이 보입니다. 시스템 설정 › 디스플레이에서 '확장' 으로 바꾸고 아래 미러링을 켜세요.")
+        } else if settings.mirrorEnabled {
+            if #available(macOS 12.3, *) {
+                lines.append("미러링: " + ScreenMirror.shared.state.message)
+            } else {
+                lines.append("미러링은 macOS 12.3 이상에서 됩니다.")
+            }
+        } else if displays.count > 1 {
+            lines.append("메인 화면: \(DisplayRoster.homeInfo(settings)?.name ?? "-") · 창은 이 화면 안에서만 움직입니다.")
+        }
+        displayStatusLabel?.stringValue = lines.joined(separator: "\n")
+    }
+
+    @objc func homeDisplayChanged(_ sender: NSPopUpButton) {
+        let value = sender.selectedItem?.representedObject as? String ?? "builtin"
+        SettingsStore.shared.update {
+            switch value {
+            case "unpinned": $0.pinToHomeDisplay = false
+            case "builtin": $0.pinToHomeDisplay = true; $0.homeDisplayID = nil
+            default: $0.pinToHomeDisplay = true; $0.homeDisplayID = value
+            }
+        }
+        DisplayPinner.shared.enforceSoon(reason: .settingChanged)
+        syncDisplayControls()
+    }
+
+    @objc func mirrorToggled(_ sender: NSButton) {
+        let on = sender.state == .on
+        SettingsStore.shared.update { $0.mirrorEnabled = on }
+        if #available(macOS 12.3, *) { ScreenMirror.shared.reconcile() }
+        syncDisplayControls()
+    }
+
+    @objc func mirrorTargetChanged(_ sender: NSPopUpButton) {
+        let value = sender.selectedItem?.representedObject as? String ?? "auto"
+        SettingsStore.shared.update { $0.mirrorTargetDisplayID = value == "auto" ? nil : value }
+        if #available(macOS 12.3, *) { ScreenMirror.shared.reconcile() }
+        syncDisplayControls()
     }
 
     @objc func textSelectionToggled(_ sender: NSButton) {
@@ -6305,6 +6828,7 @@ class PrompterWindowController: NSWindowController, NSWindowDelegate {
         settingsController?.showWindow(nil)
         settingsController?.window?.makeKeyAndOrderFront(nil)
         settingsController?.showRegistrationFailures()
+        DisplayPinner.shared.enforceSoon(reason: .shown)
     }
 
     /// 대본 라이브러리를 연다. 이미 떠 있으면 앞으로 가져오고 트리를 최신으로 맞춘다
@@ -6318,6 +6842,7 @@ class PrompterWindowController: NSWindowController, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         libraryController?.showWindow(nil)
         libraryController?.window?.makeKeyAndOrderFront(nil)
+        DisplayPinner.shared.enforceSoon(reason: .shown)
     }
 }
 
@@ -6328,6 +6853,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var resignObserver: Any?
     private var hotkeyFailureMenuItem: NSMenuItem?
     private var visibilityMenuItem: NSMenuItem?
+    private var mirrorMenuItem: NSMenuItem?
     private var playMenuItem: NSMenuItem?
     private var clickThroughMenuItem: NSMenuItem?
     private var scriptMenuItem: NSMenuItem?
@@ -6355,6 +6881,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         prompterController.showWindow(nil)
         PrompterWindowController.debugFrame("after-showWindow", prompterController.window?.frame ?? .zero)
+
+        // 메인 화면 고정과 자체 미러링(v1.6)
+        DisplayPinner.shared.windowsProvider = { [weak self] in
+            guard let controller = self?.prompterController else { return [] }
+            return [controller.window, controller.settingsController?.window, controller.libraryController?.window]
+                .compactMap { $0 }
+        }
+        DisplayPinner.shared.onSnapBack = { [weak self] message in
+            self?.prompterController.prompterView.overlay.showToast(message)
+        }
+        DisplayPinner.shared.install()
+        DisplayPinner.shared.enforceSoon(reason: .shown)
+        if #available(macOS 12.3, *) {
+            ScreenMirror.shared.onStateChange = { [weak self] _ in
+                self?.prompterController.settingsController?.syncDisplayControls()
+            }
+            ScreenMirror.shared.reconcile()
+        }
 
         // Setup global hotkeys
         setupHotkeys()
@@ -6547,6 +7091,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(NSMenuItem(title: "클립보드를 대본으로", action: #selector(pasteClipboardAsScript), keyEquivalent: ""))
         menu.addItem(NSMenuItem.separator())
 
+        // 강의 직전 모니터를 꽂고 바로 켜는 일이 잦아 설정 창을 열지 않고도 켜고 끌 수 있게 한다.
+        mirrorMenuItem = NSMenuItem(title: "외장 모니터로 미러링 (ShadowCue 창 제외)",
+                                    action: #selector(toggleMirror), keyEquivalent: "")
+        menu.addItem(mirrorMenuItem!)
         menu.addItem(NSMenuItem(title: "설정...", action: #selector(showSettings), keyEquivalent: ","))
 
         let maintenance = NSMenuItem(title: "설정 관리", action: nil, keyEquivalent: "")
@@ -6579,6 +7127,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         playMenuItem?.title = controller.isPlaying ? "일시정지" : "재생"
         playMenuItem?.state = controller.isPlaying ? .on : .off
         clickThroughMenuItem?.state = controller.isClickThrough ? .on : .off
+        mirrorMenuItem?.state = SettingsStore.shared.settings.mirrorEnabled ? .on : .off
         rebuildScriptMenu()
         rebuildBoardMenu()
     }
@@ -6827,6 +7376,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func scrollToTop() {
         prompterController.scrollToTop()
+    }
+
+    @objc func toggleMirror() {
+        guard #available(macOS 12.3, *) else { return }
+        let on = !SettingsStore.shared.settings.mirrorEnabled
+        SettingsStore.shared.update { $0.mirrorEnabled = on }
+        ScreenMirror.shared.reconcile()
+        prompterController.settingsController?.syncDisplayControls()
+        prompterController.prompterView.overlay.showToast(on ? "미러링 켬 — \(ScreenMirror.shared.state.message)" : "미러링 끔")
     }
 
     @objc func showSettings() {
@@ -8831,7 +9389,172 @@ func runStealthProbe() -> Int32 {
     return allOK ? 0 : 1
 }
 
+func runDisplaySelfTest() -> Bool {
+    var ok = true
+    func check(_ label: String, _ condition: Bool) {
+        print("\(condition ? "PASS" : "FAIL") \(label)")
+        if !condition { ok = false }
+    }
+    // 위치 옮기기: 외장(오른쪽) → 내장(왼쪽). 상대 위치 유지 + 화면 안으로.
+    let builtin = NSRect(x: 0, y: 0, width: 1512, height: 944)
+    let external = NSRect(x: 1512, y: -200, width: 2560, height: 1415)
+    let moved = DisplayRoster.remap(NSRect(x: 3600, y: 900, width: 600, height: 400), from: external, to: builtin)
+    check("화면 옮김: 결과가 메인 화면 안", builtin.contains(moved))
+    check("화면 옮김: 크기 유지", moved.width == 600 && moved.height == 400)
+    let huge = DisplayRoster.remap(NSRect(x: 1600, y: 0, width: 2400, height: 1300), from: external, to: builtin)
+    check("화면 옮김: 큰 창은 메인 화면 크기로 줄임", huge.width == 1512 && huge.height == 944 && builtin.contains(huge))
+
+    // 설정 기본값: 내장 화면 고정·미러링 끔
+    let fresh = Settings()
+    check("기본: 메인 화면 고정 켬", fresh.pinToHomeDisplay && fresh.homeDisplayID == nil)
+    check("기본: 미러링 끔", !fresh.mirrorEnabled && fresh.mirrorTargetDisplayID == nil)
+    if let legacy = try? JSONDecoder().decode(Settings.self, from: #"{"schema":1,"fontSize":40}"#.data(using: .utf8)!) {
+        check("옛 설정에서 올라와도 고정 켬·미러링 끔", legacy.pinToHomeDisplay && !legacy.mirrorEnabled)
+    } else {
+        check("옛 설정 디코드", false)
+    }
+
+    // 메인 화면 판정: 저장값이 없으면 내장 화면, 모르는 UUID 면 내장 화면으로 돌아온다
+    if let builtinInfo = DisplayRoster.all().first(where: { $0.isBuiltin }) {
+        check("메인 화면 기본 = 내장", DisplayRoster.homeInfo(fresh)?.id == builtinInfo.id)
+        var gone = fresh
+        gone.homeDisplayID = "00000000-0000-0000-0000-000000000000"
+        check("연결 안 된 화면이면 내장으로", DisplayRoster.homeInfo(gone)?.id == builtinInfo.id)
+    } else {
+        print("INFO 내장 화면 없음 — 판정 검사 건너뜀")
+    }
+    check("미러 대상은 메인과 다른 화면", DisplayRoster.mirrorTarget(fresh).map { $0.id != DisplayRoster.homeInfo(fresh)?.id } ?? true)
+
+    // 설정 창에 화면 컨트롤이 있다
+    let controller = PrompterWindowController()
+    let settings = SettingsWindowController(prompterController: controller)
+    check("설정 창: 메인 화면·미러링 컨트롤",
+          settings.homeDisplayPopup != nil && settings.mirrorCheckbox != nil && settings.mirrorTargetPopup != nil)
+    check("설정 창: 메인 화면 첫 항목 = 내장", settings.homeDisplayPopup?.itemTitles.first == "맥북 내장 화면 (기본)")
+    check("설정 창: 미러링 기본 꺼짐", settings.mirrorCheckbox?.state == .off)
+
+    // 미러 창은 녹화 제외 가드가 건드리지 않는다(외장 화면 공유 때 보여야 함)
+    if #available(macOS 12.3, *) {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 10, height: 10), styleMask: [.borderless],
+                         backing: .buffered, defer: false)
+        w.identifier = ScreenMirror.windowID
+        w.sharingType = .readOnly
+        StealthGuard.hide(w)
+        check("미러 창은 스텔스 가드 예외", w.sharingType == .readOnly)
+        let other = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 10, height: 10), styleMask: [.borderless],
+                             backing: .buffered, defer: false)
+        other.sharingType = .readOnly
+        StealthGuard.hide(other)
+        check("다른 창은 가드가 숨김", other.sharingType == NSWindow.SharingType.none)
+    }
+    print("\(ok ? "PASS" : "FAIL") v1.6 화면 고정·미러링")
+    return ok
+}
+
+/// `ShadowCue --mirror-probe` — 자체 미러링이 쓰는 ScreenCaptureKit 스트림을 실제로 돌려,
+/// 받은 프레임에 ShadowCue 창이 **빠져 있는지** 픽셀로 잰다.
+/// 일부러 녹화 제외(sharingType)를 끈 자홍색 창을 띄운다 — 그래도 빠지면 필터의 앱 제외가 동작한 것이다.
+func runMirrorProbe() -> Int32 {
+    guard #available(macOS 12.3, *) else { print("FAIL macOS 12.3 이상 필요"); return 2 }
+    let env = ProcessInfo.processInfo.environment
+    guard let dir = env["SHADOWCUE_SUPPORT_DIR"], !dir.isEmpty,
+          let suite = env["SHADOWCUE_DEFAULTS_SUITE"], !suite.isEmpty else {
+        print("FAIL 격리 환경(SHADOWCUE_SUPPORT_DIR·SHADOWCUE_DEFAULTS_SUITE) 없이 실행하지 않음")
+        return 2
+    }
+    _ = NSApplication.shared
+    NSApp.setActivationPolicy(.accessory)
+    StealthGuard.install()
+    guard let home = DisplayRoster.homeInfo() else { print("FAIL 화면 없음"); return 1 }
+    print("INFO 메인 화면: \(home.name) (내장=\(home.isBuiltin)), 연결된 화면 \(DisplayRoster.all().count)개, 하드웨어 미러링=\(DisplayRoster.isHardwareMirroring())")
+    guard CGPreflightScreenCaptureAccess() else {
+        print("FAIL 화면 기록 권한 없음 — 이 터미널에 권한을 주고 다시 실행")
+        return 1
+    }
+
+    let visible = home.screen.visibleFrame
+    let marker = NSWindow(contentRect: NSRect(x: visible.midX - 150, y: visible.midY - 100, width: 300, height: 200),
+                          styleMask: [.borderless], backing: .buffered, defer: false)
+    // 기본은 실제 ShadowCue 창과 같은 조건(녹화 제외 켬). SHADOWCUE_PROBE_MARKER_VISIBLE=1 이면 일부러 끈다.
+    let markerVisible = env["SHADOWCUE_PROBE_MARKER_VISIBLE"] == "1"
+    if markerVisible {
+        marker.identifier = StealthGuard.probeControlID
+        marker.sharingType = .readOnly
+    } else {
+        marker.sharingType = .none
+    }
+    marker.backgroundColor = NSColor(srgbRed: 1, green: 0, blue: 1, alpha: 1)
+    marker.isOpaque = true
+    marker.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2000)
+    marker.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    marker.orderFrontRegardless()
+
+    let mirror = ScreenMirror.shared
+    mirror.startProbe(home: home)
+    let deadline = Date().addingTimeInterval(6)
+    while mirror.framesReceived < 5, Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    }
+    var ok = true
+    func check(_ label: String, _ condition: Bool) {
+        print("\(condition ? "PASS" : "FAIL") \(label)")
+        if !condition { ok = false }
+    }
+    check("스트림 프레임 수신 (\(mirror.framesReceived)개, 상태: \(mirror.state.message))", mirror.framesReceived > 0)
+
+    if let surface = mirror.lastSurface {
+        let ci = CIImage(ioSurface: surface)
+        let context = CIContext()
+        if let cg = context.createCGImage(ci, from: ci.extent) {
+            let rep = NSBitmapImageRep(cgImage: cg)
+            // 프레임은 메인 화면 전체(픽셀). 창 위치를 화면 기준 픽셀로 바꾼다(위가 0).
+            let scale = CGFloat(rep.pixelsWide) / home.screen.frame.width
+            let f = marker.frame
+            var magenta = 0, sampled = 0
+            for dy in stride(from: 20, to: Int(f.height) - 20, by: 10) {
+                for dx in stride(from: 20, to: Int(f.width) - 20, by: 10) {
+                    let px = Int((f.minX - home.screen.frame.minX + CGFloat(dx)) * scale)
+                    let py = Int((home.screen.frame.maxY - f.maxY + CGFloat(dy)) * scale)
+                    guard let c = rep.colorAt(x: px, y: py)?.usingColorSpace(.sRGB) else { continue }
+                    sampled += 1
+                    if c.redComponent > 0.85, c.blueComponent > 0.85, c.greenComponent < 0.25 { magenta += 1 }
+                }
+            }
+            check("미러 프레임에 ShadowCue 창 없음 (자홍 \(magenta)/\(sampled))", sampled > 0 && magenta == 0)
+            // 프레임이 통째로 비어도 "자홍 0" 이 나온다. 실제 화면이 담겼는지(밝기가 고르지 않은지) 본다.
+            var levels = Set<Int>()
+            for y in stride(from: 0, to: rep.pixelsHigh, by: max(1, rep.pixelsHigh / 40)) {
+                for x in stride(from: 0, to: rep.pixelsWide, by: max(1, rep.pixelsWide / 40)) {
+                    if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) {
+                        levels.insert(Int((c.redComponent + c.greenComponent + c.blueComponent) * 20))
+                    }
+                }
+            }
+            check("미러 프레임에 실제 화면이 담김 (밝기 단계 \(levels.count)가지)", levels.count >= 8)
+            if let out = env["SHADOWCUE_PREVIEW_PNG"], !out.isEmpty {
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
+            }
+        } else {
+            check("프레임 변환", false)
+        }
+    }
+
+    // 대조: 같은 창을 screencapture -l 로 찍으면 보여야 한다(= 녹화 제외가 꺼진 창이라는 증거).
+    let control = probeCapture(windowID: marker.windowNumber,
+                               to: URL(fileURLWithPath: dir).appendingPathComponent("marker.png"))
+    check("자홍 창 녹화 제외 상태가 의도대로 (\(markerVisible ? "꺼짐" : "켬"), 불투명 \(control.opaque))",
+          control.captured == markerVisible)
+
+    mirror.stop()
+    marker.orderOut(nil)
+    print(ok ? "PASS 미러링 실측" : "FAIL 미러링 실측")
+    return ok ? 0 : 1
+}
+
 // MARK: - Main
+if CommandLine.arguments.contains("--mirror-probe") {
+    exit(runMirrorProbe())
+}
 if CommandLine.arguments.contains("--stealth-probe") {
     exit(runStealthProbe())
 }
@@ -8865,7 +9588,8 @@ if CommandLine.arguments.contains("--selftest") {
     let buttonsOK = runWindowButtonsSelfTest()
     let cheatOK = runCheatSheetSelfTest()
     let mediaOK = runMediaSelfTest()
-    exit(mediaOK && persistenceOK && layoutOK && mirrorOK && mirrorLayoutOK
+    let displayOK = runDisplaySelfTest()
+    exit(displayOK && mediaOK && persistenceOK && layoutOK && mirrorOK && mirrorLayoutOK
          && buttonsOK && cheatOK && supportDirOK
          && migrationOK && corruptionOK && decoderOK && crudOK && treeOK
          && libWindowOK && deleteSyncOK && ctxMenuOK && dragDropOK
