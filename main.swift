@@ -183,11 +183,11 @@ struct Settings: Codable, Equatable {
     var mirrorVertical: Bool = false
     /// 프롬프터에서 드래그로 글자를 골라 복사(v1.5). 켜면 창은 ⌘+드래그로 옮긴다.
     var allowTextSelection: Bool = false
+    /// 프롬프터에서 클릭한 문장에 형광펜(v1.6.1).
+    var markClickedSentence: Bool = true
     // 화면(v1.6)
-    /// 메인 화면의 UUID. nil = 맥북 내장 화면.
+    /// 메인 화면의 UUID. nil = 맥북 내장 화면. 미러링을 켰을 때 ShadowCue 창이 머무는 화면이다.
     var homeDisplayID: String?
-    /// ShadowCue 창을 메인 화면 안에만 둔다(false = 제한 없음, v1.5 까지의 동작).
-    var pinToHomeDisplay: Bool = true
     /// 메인 화면을 외장 모니터로 보내는 자체 미러링(ShadowCue 창 제외).
     var mirrorEnabled: Bool = false
     /// 미러링 대상 화면 UUID. nil = 메인이 아닌 첫 화면.
@@ -239,8 +239,8 @@ struct Settings: Codable, Equatable {
         mirrorHorizontal  = value(.mirrorHorizontal, fallback.mirrorHorizontal)
         mirrorVertical    = value(.mirrorVertical, fallback.mirrorVertical)
         allowTextSelection = value(.allowTextSelection, fallback.allowTextSelection)
+        markClickedSentence = value(.markClickedSentence, fallback.markClickedSentence)
         homeDisplayID      = value(.homeDisplayID, fallback.homeDisplayID)
-        pinToHomeDisplay   = value(.pinToHomeDisplay, fallback.pinToHomeDisplay)
         mirrorEnabled      = value(.mirrorEnabled, fallback.mirrorEnabled)
         mirrorTargetDisplayID = value(.mirrorTargetDisplayID, fallback.mirrorTargetDisplayID)
         libraryWindowFrame       = value(.libraryWindowFrame, fallback.libraryWindowFrame)
@@ -1748,11 +1748,12 @@ enum DisplayRoster {
     }
 }
 
-/// ShadowCue 창(프롬프터·라이브러리·설정)을 메인 화면 안에 붙잡아 둔다.
+/// **자체 미러링이 켜져 있는 동안** ShadowCue 창(프롬프터·라이브러리·설정)을 메인 화면 안에 붙잡아 둔다.
 ///
-/// 외장 모니터·프로젝터는 청중이 보는 화면이다. 창이 실수로 그쪽에 넘어가면 대본이 그대로 노출된다
+/// 미러링 중 외장 모니터는 청중이 보는 화면이다. 창이 실수로 그쪽에 넘어가면 대본이 그대로 노출된다
 /// (녹화 제외는 **녹화·공유에만** 걸리고 실제 모니터 출력에는 걸리지 않는다).
-/// 그래서 끌어서 넘겨도, 모니터를 새로 꽂아도, 창은 메인 화면으로 돌아온다.
+/// 미러링이 꺼져 있으면 아무것도 하지 않는다 — 외장 모니터에 프롬프터를 두고 쓰는 구성(회사 맥의 Dell)을
+/// 깨지 않기 위해서다(2026-12-10 결정: "미러링할 때만 메인이 맥북, 그 외에는 상관없음").
 final class DisplayPinner {
     static let shared = DisplayPinner()
 
@@ -1784,6 +1785,9 @@ final class DisplayPinner {
 
     enum Reason { case userMoved, screensChanged, settingChanged, shown }
 
+    /// 붙잡기는 미러링을 켰을 때만.
+    static func isActive(_ settings: Settings) -> Bool { settings.mirrorEnabled }
+
     /// 끌기 도중에는 건드리지 않는다 — 마우스를 놓은 뒤 한 번만 판정한다.
     func enforceSoon(reason: Reason) {
         pending?.cancel()
@@ -1806,18 +1810,22 @@ final class DisplayPinner {
     @discardableResult
     func enforce(reason: Reason) -> Int {
         let settings = SettingsStore.shared.settings
-        guard settings.pinToHomeDisplay, let home = DisplayRoster.homeInfo(settings) else { return 0 }
+        guard Self.isActive(settings), let home = DisplayRoster.homeInfo(settings) else {
+            PrompterWindowController.debugFrame("pin-skip", .zero)
+            return 0
+        }
         var moved = 0
         for window in windowsProvider() where window.isVisible {
             guard let current = window.screen,
                   let currentID = DisplayRoster.displayID(of: current),
                   currentID != home.id || !home.screen.visibleFrame.intersects(window.frame) else { continue }
             let target = DisplayRoster.remap(window.frame, from: current.visibleFrame, to: home.screen.visibleFrame)
+            PrompterWindowController.debugFrame("pin-move \(currentID)->\(home.id)", target)
             window.setFrame(target, display: true, animate: false)
             moved += 1
         }
         if moved > 0, reason == .userMoved {
-            onSnapBack?("메인 화면(\(home.name)) 밖으로는 옮기지 않습니다 — 설정에서 바꿀 수 있습니다")
+            onSnapBack?("미러링 중에는 메인 화면(\(home.name)) 밖으로 옮기지 않습니다")
         }
         return moved
     }
@@ -2878,13 +2886,34 @@ final class PrompterTextView: NSTextView {
     /// 비활성 패널(`becomesKeyOnlyIfNeeded`)이 선택 중에만 키 창이 되게 한다 — ⌘C 가 여기로 와야 한다.
     override var needsPanelToBecomeKey: Bool { isSelectable }
 
+    /// 클릭(움직임 없이 눌렀다 뗌)을 알린다 — 프롬프터가 그 문장에 형광펜을 칠한다(v1.6.1).
+    var onClick: ((NSEvent) -> Void)?
+
     /// 선택이 켜져 있으면 끌기는 글자 선택이 된다. 창은 ⌘ 를 누른 채 끌어서 옮긴다.
+    /// 선택이 꺼져 있으면(기본) 끌기는 창 이동, 제자리 클릭은 문장 표시다.
     override func mouseDown(with event: NSEvent) {
         if isSelectable, event.modifierFlags.contains(.command), let window {
             window.performDrag(with: event)
             return
         }
+        if !isSelectable {
+            guard let window else { return }
+            let start = event.locationInWindow
+            while let next = window.nextEvent(matching: [.leftMouseUp, .leftMouseDragged]) {
+                if next.type == .leftMouseUp {
+                    onClick?(event)
+                    return
+                }
+                let dx = next.locationInWindow.x - start.x, dy = next.locationInWindow.y - start.y
+                if dx * dx + dy * dy > 9 {      // 3pt 넘게 움직이면 창 끌기
+                    window.performDrag(with: event)
+                    return
+                }
+            }
+            return
+        }
         super.mouseDown(with: event)
+        if selectedRange().length == 0 { onClick?(event) }
     }
 
     /// RTF 로 내보내면 이미지 첨부·표 블록·큐 칩 배경까지 딸려 가서 받는 쪽이 지저분해진다. 글자만 준다.
@@ -2934,8 +2963,118 @@ class PrompterView: NSView {
         }
     }
 
+    // MARK: 읽던 문장 표시 (v1.6.1)
+
+    /// 클릭한 문장에 형광펜을 칠한다(기본 켬). 대본을 읽다가 어디까지 읽었는지 놓치지 않게.
+    var marksClickedSentence = true {
+        didSet {
+            guard marksClickedSentence != oldValue else { return }
+            if !marksClickedSentence { clearSentenceMark() }
+            SettingsStore.shared.update { $0.markClickedSentence = marksClickedSentence }
+        }
+    }
+    /// `==형광==`(노랑)과 헷갈리지 않게 다른 색을 쓴다.
+    static let sentenceMarkColor = NSColor.systemGreen.withAlphaComponent(0.4)
+    private(set) var markedRange: NSRange?
+    private var markedText: String?
+
+    /// 미러 반전은 레이어 transform 이라 AppKit 좌표 변환이 모른다. 클릭 위치를 직접 되돌린다.
+    func textPoint(fromWindowPoint location: NSPoint) -> NSPoint {
+        var p = convert(location, from: nil)
+        if mirrorHorizontal { p.x = bounds.width - p.x }
+        if mirrorVertical { p.y = bounds.height - p.y }
+        return textView.convert(p, from: self)
+    }
+
+    private func handleClick(_ event: NSEvent) {
+        guard marksClickedSentence, let textView else { return }
+        let point = textPoint(fromWindowPoint: event.locationInWindow)
+        // 글이 없는 곳(마지막 줄 아래)을 누르면 지운다.
+        if let lm = textView.layoutManager, let tc = textView.textContainer {
+            let used = lm.usedRect(for: tc).offsetBy(dx: textView.textContainerOrigin.x, dy: textView.textContainerOrigin.y)
+            if point.y > used.maxY { clearSentenceMark(); return }
+        }
+        markSentence(atCharacterIndex: textView.characterIndexForInsertion(at: point))
+    }
+
+    /// 문자 위치가 속한 문장을 칠한다. 같은 문장을 다시 누르면 지운다.
+    func markSentence(atCharacterIndex rawIndex: Int) {
+        guard let range = Self.sentenceRange(in: textView.string, at: rawIndex) else {
+            clearSentenceMark()
+            return
+        }
+        if markedRange == range { clearSentenceMark(); return }
+        applySentenceMark(range)
+    }
+
+    /// 문장 범위. 문장 부호가 없으면 그 줄 전체. 빈 줄·그림 줄이면 nil.
+    static func sentenceRange(in string: String, at rawIndex: Int) -> NSRange? {
+        let ns = string as NSString
+        guard ns.length > 0 else { return nil }
+        var index = min(max(0, rawIndex), ns.length - 1)
+        // 줄 끝(줄바꿈 바로 앞)을 누르면 인덱스가 줄바꿈을 가리킨다 — 그 줄로 본다.
+        if index > 0, CharacterSet.newlines.contains(UnicodeScalar(ns.character(at: index)) ?? " "),
+           !CharacterSet.newlines.contains(UnicodeScalar(ns.character(at: index - 1)) ?? " ") {
+            index -= 1
+        }
+        let paragraph = ns.paragraphRange(for: NSRange(location: index, length: 0))
+        var found: NSRange?
+        ns.enumerateSubstrings(in: paragraph, options: .bySentences) { _, range, enclosing, stop in
+            if NSLocationInRange(index, enclosing) { found = range; stop.pointee = true }
+        }
+        var target = found ?? paragraph
+        let trim = CharacterSet.whitespacesAndNewlines
+        while target.length > 0, let u = UnicodeScalar(ns.character(at: target.location + target.length - 1)),
+              trim.contains(u) { target.length -= 1 }
+        while target.length > 0, let u = UnicodeScalar(ns.character(at: target.location)), trim.contains(u) {
+            target.location += 1; target.length -= 1
+        }
+        guard target.length > 0 else { return nil }
+        let text = ns.substring(with: target).replacingOccurrences(of: "\u{FFFC}", with: "")
+        guard !text.trimmingCharacters(in: trim).isEmpty else { return nil }
+        return target
+    }
+
+    private func applySentenceMark(_ range: NSRange) {
+        guard let lm = textView.layoutManager else { return }
+        let full = NSRange(location: 0, length: (textView.string as NSString).length)
+        lm.removeTemporaryAttribute(.backgroundColor, forCharacterRange: full)
+        lm.addTemporaryAttribute(.backgroundColor, value: Self.sentenceMarkColor, forCharacterRange: range)
+        markedRange = range
+        markedText = (textView.string as NSString).substring(with: range)
+    }
+
+    func clearSentenceMark() {
+        if let lm = textView?.layoutManager {
+            lm.removeTemporaryAttribute(.backgroundColor,
+                                       forCharacterRange: NSRange(location: 0, length: (textView.string as NSString).length))
+        }
+        markedRange = nil
+        markedText = nil
+    }
+
+    /// 다시 그린 뒤(글자 크기·대본 수정) 같은 문장을 찾아 다시 칠한다. 여러 곳에 있으면 원래 자리에 가장 가까운 것.
+    private func restoreSentenceMark() {
+        guard let text = markedText, let previous = markedRange else { return }
+        let ns = textView.string as NSString
+        var best: NSRange?
+        var search = NSRange(location: 0, length: ns.length)
+        while search.length > 0 {
+            let r = ns.range(of: text, options: [], range: search)
+            if r.location == NSNotFound { break }
+            if best == nil || abs(r.location - previous.location) < abs(best!.location - previous.location) { best = r }
+            let next = r.location + max(1, r.length)
+            search = NSRange(location: next, length: ns.length - next)
+        }
+        if let best { applySentenceMark(best) } else { clearSentenceMark() }
+    }
+
     /// 셀프테스트용 — 렌더 결과를 그대로 본다.
     var renderedTextForTest: NSAttributedString { textView?.textStorage ?? NSAttributedString() }
+    var markTemporaryColorForTest: NSColor? {
+        guard let range = markedRange, let lm = textView?.layoutManager else { return nil }
+        return lm.temporaryAttribute(.backgroundColor, atCharacterIndex: range.location, effectiveRange: nil) as? NSColor
+    }
     var textViewForTest: PrompterTextView? { textView }
 
     /// 자동 스크롤을 멈출 지점. (문자 위치, 초) — parseMarkdown 이 채운다.
@@ -3191,6 +3330,7 @@ class PrompterView: NSView {
 
         textView.isEditable = false
         textView.isSelectable = allowsTextSelection
+        textView.onClick = { [weak self] event in self?.handleClick(event) }
         textView.drawsBackground = false
         textView.backgroundColor = .clear
 
@@ -3797,6 +3937,9 @@ class PrompterView: NSView {
         }
         scrollView.reflectScrolledClipView(clipView)
         overlay.progress = newMax > 0 ? Double(clipView.bounds.origin.y / newMax) : 0
+
+        // 새 대본이면 표시를 지우고, 같은 대본을 다시 그린 경우면 같은 문장을 다시 칠한다.
+        if preserveScroll { restoreSentenceMark() } else { clearSentenceMark() }
     }
 
     func calculateTotalHeight() -> CGFloat {
@@ -4289,10 +4432,18 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
         selectable.state = prompterController.prompterView.allowsTextSelection ? .on : .off
         selectable.frame = NSRect(x: leftMargin, y: yOffset, width: 400, height: 20)
         contentView.addSubview(selectable)
+        yOffset -= 28
+
+        let markSentence = NSButton(checkboxWithTitle: "클릭한 문장에 형광펜 (같은 문장을 다시 누르면 지움)",
+                                    target: self, action: #selector(sentenceMarkToggled(_:)))
+        markSentence.state = prompterController.prompterView.marksClickedSentence ? .on : .off
+        markSentence.frame = NSRect(x: leftMargin, y: yOffset, width: 400, height: 20)
+        contentView.addSubview(markSentence)
         yOffset -= 35
 
         // === 화면 (v1.6) ===
         let homeLabel = NSTextField(labelWithString: "메인 화면:")
+        homeLabel.toolTip = "미러링 중 ShadowCue 창이 머무는 화면. 이 화면을 외장 모니터로 보냅니다."
         homeLabel.frame = NSRect(x: leftMargin, y: yOffset, width: labelWidth, height: 20)
         contentView.addSubview(homeLabel)
         let homePopup = NSPopUpButton(frame: NSRect(x: controlX, y: yOffset - 2, width: controlWidth - 5, height: 25))
@@ -4571,11 +4722,7 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 popup.addItem(withTitle: "연결 안 된 화면 (지금은 내장 화면 사용)")
                 popup.lastItem?.representedObject = stored
             }
-            popup.menu?.addItem(.separator())
-            popup.addItem(withTitle: "제한 없음 (어느 화면이든)")
-            popup.lastItem?.representedObject = "unpinned"
-
-            let selected: String = !settings.pinToHomeDisplay ? "unpinned" : (settings.homeDisplayID ?? "builtin")
+            let selected: String = settings.homeDisplayID ?? "builtin"
             if let item = popup.itemArray.first(where: { ($0.representedObject as? String) == selected }) {
                 popup.select(item)
             }
@@ -4607,20 +4754,17 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 lines.append("미러링은 macOS 12.3 이상에서 됩니다.")
             }
         } else if displays.count > 1 {
-            lines.append("메인 화면: \(DisplayRoster.homeInfo(settings)?.name ?? "-") · 창은 이 화면 안에서만 움직입니다.")
+            lines.append("미러링을 켜면 ShadowCue 창은 메인 화면(\(DisplayRoster.homeInfo(settings)?.name ?? "-"))에만 머뭅니다. 꺼져 있을 땐 어느 화면에 둬도 됩니다.")
+        }
+        if settings.mirrorEnabled, displays.count > 1, !DisplayRoster.isHardwareMirroring() {
+            lines.append("ShadowCue 창은 메인 화면(\(DisplayRoster.homeInfo(settings)?.name ?? "-")) 안에서만 움직입니다.")
         }
         displayStatusLabel?.stringValue = lines.joined(separator: "\n")
     }
 
     @objc func homeDisplayChanged(_ sender: NSPopUpButton) {
         let value = sender.selectedItem?.representedObject as? String ?? "builtin"
-        SettingsStore.shared.update {
-            switch value {
-            case "unpinned": $0.pinToHomeDisplay = false
-            case "builtin": $0.pinToHomeDisplay = true; $0.homeDisplayID = nil
-            default: $0.pinToHomeDisplay = true; $0.homeDisplayID = value
-            }
-        }
+        SettingsStore.shared.update { $0.homeDisplayID = value == "builtin" ? nil : value }
         DisplayPinner.shared.enforceSoon(reason: .settingChanged)
         syncDisplayControls()
     }
@@ -4629,6 +4773,7 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let on = sender.state == .on
         SettingsStore.shared.update { $0.mirrorEnabled = on }
         if #available(macOS 12.3, *) { ScreenMirror.shared.reconcile() }
+        DisplayPinner.shared.enforceSoon(reason: .settingChanged)
         syncDisplayControls()
     }
 
@@ -4637,6 +4782,10 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
         SettingsStore.shared.update { $0.mirrorTargetDisplayID = value == "auto" ? nil : value }
         if #available(macOS 12.3, *) { ScreenMirror.shared.reconcile() }
         syncDisplayControls()
+    }
+
+    @objc func sentenceMarkToggled(_ sender: NSButton) {
+        prompterController?.prompterView.marksClickedSentence = (sender.state == .on)
     }
 
     @objc func textSelectionToggled(_ sender: NSButton) {
@@ -6206,6 +6355,7 @@ class PrompterWindowController: NSWindowController, NSWindowDelegate {
         prompterView.mirrorHorizontal = settings.mirrorHorizontal
         prompterView.mirrorVertical = settings.mirrorVertical
         prompterView.allowsTextSelection = settings.allowTextSelection
+        prompterView.marksClickedSentence = settings.markClickedSentence
         scrollSpeed = CGFloat(settings.scrollSpeed)
         countdownEnabled = settings.countdownEnabled
 
@@ -7383,6 +7533,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let on = !SettingsStore.shared.settings.mirrorEnabled
         SettingsStore.shared.update { $0.mirrorEnabled = on }
         ScreenMirror.shared.reconcile()
+        DisplayPinner.shared.enforceSoon(reason: .settingChanged)
         prompterController.settingsController?.syncDisplayControls()
         prompterController.prompterView.overlay.showToast(on ? "미러링 켬 — \(ScreenMirror.shared.state.message)" : "미러링 끔")
     }
@@ -9406,13 +9557,17 @@ func runDisplaySelfTest() -> Bool {
 
     // 설정 기본값: 내장 화면 고정·미러링 끔
     let fresh = Settings()
-    check("기본: 메인 화면 고정 켬", fresh.pinToHomeDisplay && fresh.homeDisplayID == nil)
-    check("기본: 미러링 끔", !fresh.mirrorEnabled && fresh.mirrorTargetDisplayID == nil)
-    if let legacy = try? JSONDecoder().decode(Settings.self, from: #"{"schema":1,"fontSize":40}"#.data(using: .utf8)!) {
-        check("옛 설정에서 올라와도 고정 켬·미러링 끔", legacy.pinToHomeDisplay && !legacy.mirrorEnabled)
+    check("기본: 메인 화면 = 내장, 미러링 끔", fresh.homeDisplayID == nil && !fresh.mirrorEnabled && fresh.mirrorTargetDisplayID == nil)
+    if let legacy = try? JSONDecoder().decode(Settings.self, from: #"{"schema":1,"fontSize":40,"pinToHomeDisplay":true}"#.data(using: .utf8)!) {
+        check("옛 설정(v1.6 키 포함)에서 올라와도 미러링 끔", !legacy.mirrorEnabled)
     } else {
         check("옛 설정 디코드", false)
     }
+    // 붙잡기는 미러링 중에만 — 외장 모니터에 프롬프터를 두는 구성(회사 맥 Dell)을 깨지 않는다
+    check("붙잡기: 미러링 끔이면 동작 안 함", !DisplayPinner.isActive(fresh))
+    var mirroring = fresh
+    mirroring.mirrorEnabled = true
+    check("붙잡기: 미러링 켬이면 동작", DisplayPinner.isActive(mirroring))
 
     // 메인 화면 판정: 저장값이 없으면 내장 화면, 모르는 UUID 면 내장 화면으로 돌아온다
     if let builtinInfo = DisplayRoster.all().first(where: { $0.isBuiltin }) {
@@ -9447,7 +9602,54 @@ func runDisplaySelfTest() -> Bool {
         StealthGuard.hide(other)
         check("다른 창은 가드가 숨김", other.sharingType == NSWindow.SharingType.none)
     }
-    print("\(ok ? "PASS" : "FAIL") v1.6 화면 고정·미러링")
+    // 클릭한 문장 형광펜
+    let pv = PrompterView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
+    pv.setText("첫 문장입니다. 둘째 문장이에요? 셋째!\n줄바꿈 뒤 문장 부호 없는 줄\n\n끝", preserveScroll: false)
+    let rendered = pv.renderedTextForTest.string as NSString
+    let second = rendered.range(of: "둘째")
+    pv.markSentence(atCharacterIndex: second.location + 1)
+    check("형광펜: 클릭한 문장만", pv.markedRange.map { rendered.substring(with: $0) } == "둘째 문장이에요?")
+    check("형광펜: 색이 칠해짐", pv.markTemporaryColorForTest == PrompterView.sentenceMarkColor)
+    pv.markSentence(atCharacterIndex: rendered.range(of: "부호").location)
+    check("형광펜: 문장 부호 없는 줄은 줄 전체",
+          pv.markedRange.map { rendered.substring(with: $0) } == "줄바꿈 뒤 문장 부호 없는 줄")
+    pv.markSentence(atCharacterIndex: second.location)
+    pv.fontSize = 40                                   // 다시 그려도 남는다
+    check("형광펜: 글자 크기를 바꿔도 같은 문장", pv.markedRange.map { (pv.renderedTextForTest.string as NSString).substring(with: $0) } == "둘째 문장이에요?"
+          && pv.markTemporaryColorForTest == PrompterView.sentenceMarkColor)
+    pv.setText("앞에 한 줄 추가\n첫 문장입니다. 둘째 문장이에요? 셋째!", preserveScroll: true)   // 대본 수정
+    check("형광펜: 대본을 고쳐도 같은 문장을 따라감",
+          pv.markedRange.map { (pv.renderedTextForTest.string as NSString).substring(with: $0) } == "둘째 문장이에요?")
+    pv.markSentence(atCharacterIndex: (pv.renderedTextForTest.string as NSString).range(of: "둘째").location)
+    check("형광펜: 같은 문장 다시 누르면 지움", pv.markedRange == nil && pv.markTemporaryColorForTest == nil)
+    if let out = ProcessInfo.processInfo.environment["SHADOWCUE_MARK_PNG"], !out.isEmpty {
+        pv.textColor = .black
+        pv.setText("오늘은 세 가지를 이야기합니다. 첫째, 에이전트가 무엇인지 봅니다. 둘째, 실제 업무에 붙여 봅니다.\n## 첫째\n에이전트는 도구를 고르고 실행합니다. 그리고 결과를 다시 봅니다.", preserveScroll: false)
+        let ns2 = pv.renderedTextForTest.string as NSString
+        pv.markSentence(atCharacterIndex: ns2.range(of: "에이전트가 무엇").location)
+        pv.layoutSubtreeIfNeeded()
+        if let rep = pv.bitmapImageRepForCachingDisplay(in: pv.bounds) {
+            pv.cacheDisplay(in: pv.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
+        }
+        pv.textColor = .white
+    }
+    pv.markSentence(atCharacterIndex: 0)
+    let emptyLine = PrompterView.sentenceRange(in: "가\n\n나", at: 2)
+    check("형광펜: 빈 줄은 표시 안 함", emptyLine == nil)
+    pv.setText("다른 대본", preserveScroll: false)
+    check("형광펜: 다른 대본을 열면 지움", pv.markedRange == nil)
+    pv.markSentence(atCharacterIndex: 0)
+    pv.marksClickedSentence = false
+    check("형광펜: 끄면 지움", pv.markedRange == nil)
+    // 미러 반전 중 클릭 좌표
+    pv.mirrorHorizontal = true
+    let left = pv.textPoint(fromWindowPoint: NSPoint(x: 10, y: 200))
+    pv.mirrorHorizontal = false
+    let right = pv.textPoint(fromWindowPoint: NSPoint(x: 590, y: 200))
+    check("형광펜: 좌우 반전이면 클릭 x 를 뒤집음", abs(left.x - right.x) < 1)
+
+    print("\(ok ? "PASS" : "FAIL") v1.6 화면 고정·미러링·문장 형광펜")
     return ok
 }
 
@@ -9551,7 +9753,52 @@ func runMirrorProbe() -> Int32 {
     return ok ? 0 : 1
 }
 
+/// `ShadowCue --display-report` — 화면 목록·메인 화면 판정과, 메인이 아닌 화면에 둔 시험 창이
+/// 메인 화면으로 옮겨지는지 잰다(격리 환경 필수).
+func runDisplayReport() -> Int32 {
+    let env = ProcessInfo.processInfo.environment
+    guard let dir = env["SHADOWCUE_SUPPORT_DIR"], !dir.isEmpty,
+          let suite = env["SHADOWCUE_DEFAULTS_SUITE"], !suite.isEmpty else {
+        print("FAIL 격리 환경 없이 실행하지 않음"); return 2
+    }
+    _ = NSApplication.shared
+    NSApp.setActivationPolicy(.accessory)
+    for info in DisplayRoster.all() {
+        print("SCREEN \(info.name) id=\(info.id) builtin=\(info.isBuiltin) frame=\(info.screen.frame) uuid=\(info.uuid)")
+    }
+    let settings = SettingsStore.shared.settings
+    print("SETTINGS mirror=\(settings.mirrorEnabled) home=\(settings.homeDisplayID ?? "nil")")
+    guard let home = DisplayRoster.homeInfo() else { print("FAIL 메인 화면 없음"); return 1 }
+    print("HOME \(home.name)")
+    guard let other = DisplayRoster.all().first(where: { $0.id != home.id }) else {
+        print("INFO 화면이 하나뿐 — 이동 시험 건너뜀"); return 0
+    }
+    let w = NSWindow(contentRect: NSRect(x: other.screen.visibleFrame.midX - 100, y: other.screen.visibleFrame.midY - 60,
+                                         width: 200, height: 120),
+                     styleMask: [.titled], backing: .buffered, defer: false)
+    w.isReleasedWhenClosed = false
+    w.title = "화면 고정 시험"
+    w.orderFrontRegardless()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+    print("BEFORE screen=\(w.screen.map { DisplayRoster.displayID(of: $0) ?? 0 } ?? 0) frame=\(w.frame) visible=\(w.isVisible)")
+    DisplayPinner.shared.windowsProvider = { [w] }
+    let skipped = DisplayPinner.shared.enforce(reason: .shown)
+    print("\(skipped == 0 || settings.mirrorEnabled ? "PASS" : "FAIL") 미러링 꺼져 있으면 창을 옮기지 않음 (옮김 \(skipped))")
+    SettingsStore.shared.update { $0.mirrorEnabled = true }   // 격리된 설정에만 쓴다
+    let moved = DisplayPinner.shared.enforce(reason: .shown)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+    let nowID = w.screen.flatMap { DisplayRoster.displayID(of: $0) } ?? 0
+    print("AFTER moved=\(moved) screen=\(nowID) frame=\(w.frame)")
+    w.orderOut(nil)
+    let ok = nowID == home.id
+    print("\(ok ? "PASS" : "FAIL") 메인이 아닌 화면의 창이 메인 화면(\(home.name))으로 옮겨짐")
+    return ok ? 0 : 1
+}
+
 // MARK: - Main
+if CommandLine.arguments.contains("--display-report") {
+    exit(runDisplayReport())
+}
 if CommandLine.arguments.contains("--mirror-probe") {
     exit(runMirrorProbe())
 }
