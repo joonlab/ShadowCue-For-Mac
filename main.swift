@@ -179,6 +179,8 @@ struct Settings: Codable, Equatable {
     // 유리 프롬프터(반사 리그)용 반전
     var mirrorHorizontal: Bool = false
     var mirrorVertical: Bool = false
+    /// 프롬프터에서 드래그로 글자를 골라 복사(v1.5). 켜면 창은 ⌘+드래그로 옮긴다.
+    var allowTextSelection: Bool = false
 
     // 대본 라이브러리 창 — 문서가 아니라 UI 상태이므로 library.json 이 아니라 여기에 둔다.
     var libraryWindowFrame: [Double]?
@@ -225,6 +227,7 @@ struct Settings: Codable, Equatable {
         countdownEnabled  = value(.countdownEnabled, fallback.countdownEnabled)
         mirrorHorizontal  = value(.mirrorHorizontal, fallback.mirrorHorizontal)
         mirrorVertical    = value(.mirrorVertical, fallback.mirrorVertical)
+        allowTextSelection = value(.allowTextSelection, fallback.allowTextSelection)
         libraryWindowFrame       = value(.libraryWindowFrame, fallback.libraryWindowFrame)
         librarySidebarWidth      = value(.librarySidebarWidth, fallback.librarySidebarWidth)
         libraryExpandedFolderIDs = value(.libraryExpandedFolderIDs, fallback.libraryExpandedFolderIDs)
@@ -1361,6 +1364,276 @@ enum ScriptStore {
     }
 }
 
+// MARK: - 대본 속 이미지 (v1.5)
+
+/// 대본에 들어가는 이미지의 문법·경로·저장·캐시를 한곳에 모은다.
+///
+/// 대본 본문은 여전히 **순수 마크다운 텍스트**다. 이미지는 `![설명|폭](경로)` 한 줄로만 들어가고,
+/// 붙여넣기·드래그로 들어온 그림은 `assets/` 에 복사한 뒤 그 줄을 끼워 넣는다.
+/// 그래서 대본 파일을 Finder·git 으로 열어도 읽을 수 있고, 이미지가 대본 파일을 부풀리지 않는다.
+enum ScriptMedia {
+    /// 붙여넣은 그림이 복사되는 곳. 대본의 `assets/…` 상대 경로는 이 폴더의 부모(`baseURL`)를 기준으로 한다.
+    static var assetsURL: URL { ScriptStore.baseURL.appendingPathComponent("assets", isDirectory: true) }
+    /// 웹 이미지 캐시. 한 번 받아 두면 촬영 중 네트워크가 끊겨도 보인다.
+    static var remoteCacheURL: URL {
+        ScriptStore.baseURL.appendingPathComponent("cache", isDirectory: true)
+            .appendingPathComponent("remote", isDirectory: true)
+    }
+    /// 웹 이미지 다운로드가 끝나면(성공·실패 모두) 보낸다. 프롬프터가 받아 다시 그린다.
+    static let didFinishRemoteLoad = Notification.Name("ShadowCueRemoteImageLoaded")
+
+    static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "heif",
+                                               "tif", "tiff", "bmp", "webp", "pdf"]
+
+    enum Width: Equatable {
+        case points(CGFloat)
+        case percent(CGFloat)
+    }
+
+    struct ImageSpec: Equatable {
+        var alt: String
+        var source: String
+        var width: Width?
+    }
+
+    enum ImageState {
+        case ready(NSImage)
+        case loading
+        case missing
+        case failed
+    }
+
+    // MARK: 문법
+
+    private static let imageLineRegex = try! NSRegularExpression(
+        pattern: #"^\s*!\[([^\]]*)\]\(\s*<?(.+?)>?\s*\)\s*$"#)
+    private static let widthRegex = try! NSRegularExpression(
+        pattern: #"^\s*(\d+(?:\.\d+)?)\s*(%|px|pt)?\s*$"#)
+
+    /// 줄 **전체**가 이미지일 때만 이미지로 본다. 문장 중간의 `![..](..)` 는 글자로 둔다
+    /// (프롬프터는 줄 단위로 흐르므로 글 사이에 낀 그림은 읽는 흐름을 끊는다).
+    static func parseImageLine(_ line: String) -> ImageSpec? {
+        let ns = line as NSString
+        guard let m = imageLineRegex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else {
+            return nil
+        }
+        var alt = ns.substring(with: m.range(at: 1))
+        let source = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespaces)
+        guard !source.isEmpty else { return nil }
+
+        var width: Width?
+        if let bar = alt.range(of: "|", options: .backwards) {
+            let tail = String(alt[bar.upperBound...])
+            let tns = tail as NSString
+            if let wm = widthRegex.firstMatch(in: tail, range: NSRange(location: 0, length: tns.length)),
+               let value = Double(tns.substring(with: wm.range(at: 1))), value > 0 {
+                let unit = wm.range(at: 2).location != NSNotFound ? tns.substring(with: wm.range(at: 2)) : ""
+                width = unit == "%" ? .percent(CGFloat(min(value, 100))) : .points(CGFloat(value))
+                alt = String(alt[..<bar.lowerBound])
+            }
+        }
+        return ImageSpec(alt: alt.trimmingCharacters(in: .whitespaces), source: source, width: width)
+    }
+
+    static func isRemote(_ source: String) -> Bool {
+        let lower = source.lowercased()
+        return lower.hasPrefix("http://") || lower.hasPrefix("https://")
+    }
+
+    /// 대본에 적힌 경로를 실제 파일 위치로 바꾼다. 웹 주소는 캐시 파일 위치를 돌려준다.
+    static func resolve(_ source: String) -> URL? {
+        if isRemote(source) {
+            guard let url = URL(string: source) else { return nil }
+            return remoteCacheFile(for: url)
+        }
+        if source.lowercased().hasPrefix("file://") { return URL(string: source) }
+        let expanded = (source as NSString).expandingTildeInPath
+        if expanded.hasPrefix("/") { return URL(fileURLWithPath: expanded) }
+        // 상대 경로는 대본 저장소 기준. `assets/a.png` 가 기본 모양이고, 파일 이름만 적어도 assets 에서 찾는다.
+        let base = ScriptStore.baseURL.appendingPathComponent(source)
+        if FileManager.default.fileExists(atPath: base.path) { return base }
+        let inAssets = assetsURL.appendingPathComponent(source)
+        if FileManager.default.fileExists(atPath: inAssets.path) { return inAssets }
+        return base
+    }
+
+    // MARK: 불러오기
+
+    /// 같은 그림을 글자 하나 칠 때마다 디스크에서 다시 읽지 않도록 메모리에 둔다.
+    /// 키에 수정 시각을 넣어, 같은 이름으로 그림을 갈아 끼우면 새 그림이 보이게 한다.
+    private static let memoryCache = NSCache<NSString, NSImage>()
+    private static var inflight = Set<String>()
+    private static var failedRemote = Set<String>()
+
+    static func image(for source: String) -> ImageState {
+        guard let url = resolve(source) else { return .failed }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: url.path) {
+            let mtime = (try? fm.attributesOfItem(atPath: url.path)[.modificationDate] as? Date)?
+                .timeIntervalSince1970 ?? 0
+            let key = "\(url.path)#\(mtime)" as NSString
+            if let cached = memoryCache.object(forKey: key) { return .ready(cached) }
+            guard let image = NSImage(contentsOf: url), image.size.width > 0, image.size.height > 0 else {
+                return .failed
+            }
+            memoryCache.setObject(image, forKey: key)
+            return .ready(image)
+        }
+        guard isRemote(source) else { return .missing }
+        if failedRemote.contains(source) { return .failed }
+        startDownload(source)
+        return .loading
+    }
+
+    private static func startDownload(_ source: String) {
+        guard !inflight.contains(source), let remote = URL(string: source),
+              let target = remoteCacheFile(for: remote) else { return }
+        inflight.insert(source)
+        let task = URLSession.shared.downloadTask(with: remote) { tempURL, response, _ in
+            var ok = false
+            if let tempURL, let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+                try? FileManager.default.createDirectory(at: remoteCacheURL, withIntermediateDirectories: true)
+                try? FileManager.default.removeItem(at: target)
+                ok = (try? FileManager.default.moveItem(at: tempURL, to: target)) != nil
+                    && NSImage(contentsOf: target) != nil
+                if !ok { try? FileManager.default.removeItem(at: target) }
+            }
+            DispatchQueue.main.async {
+                inflight.remove(source)
+                if !ok { failedRemote.insert(source) }
+                NotificationCenter.default.post(name: didFinishRemoteLoad, object: source)
+            }
+        }
+        task.resume()
+    }
+
+    /// 실패한 웹 이미지를 다시 시도할 수 있게 기록을 지운다(대본을 다시 불러올 때 쓴다).
+    static func forgetRemoteFailures() { failedRemote.removeAll() }
+
+    static func remoteCacheFile(for url: URL) -> URL? {
+        // FNV-1a 64 — 파일 이름만 안정적이면 되므로 암호 해시까지는 필요 없다.
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in url.absoluteString.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        let ext = url.pathExtension.lowercased()
+        let suffix = imageExtensions.contains(ext) ? ext : "img"
+        return remoteCacheURL.appendingPathComponent(String(format: "%016llx", hash) + "." + suffix)
+    }
+
+    // MARK: 가져오기 (붙여넣기·드래그)
+
+    private static func uniqueAssetURL(base: String, ext: String) -> URL {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyMMdd-HHmmss"
+        let cleaned = base.components(separatedBy: CharacterSet(charactersIn: "/\\:()[]<>|\n\r\t"))
+            .joined(separator: "-")
+            .replacingOccurrences(of: " ", with: "_")
+        let stem = cleaned.isEmpty ? "image" : String(cleaned.prefix(40))
+        let tag = String(UUID().uuidString.prefix(4)).lowercased()
+        return assetsURL.appendingPathComponent("\(stem)-\(formatter.string(from: Date()))-\(tag).\(ext)")
+    }
+
+    private static func relativePath(_ url: URL) -> String {
+        "assets/" + url.lastPathComponent
+    }
+
+    /// 그림 파일을 assets 로 복사하고 대본에 쓸 상대 경로를 돌려준다.
+    static func importImage(fileURL: URL) -> String? {
+        let ext = fileURL.pathExtension.lowercased()
+        guard imageExtensions.contains(ext) else { return nil }
+        try? FileManager.default.createDirectory(at: assetsURL, withIntermediateDirectories: true)
+        let target = uniqueAssetURL(base: fileURL.deletingPathExtension().lastPathComponent, ext: ext)
+        do {
+            try FileManager.default.copyItem(at: fileURL, to: target)
+            return relativePath(target)
+        } catch {
+            return nil
+        }
+    }
+
+    /// 화면 캡처·브라우저에서 복사한 그림처럼 파일이 없는 그림을 PNG 로 저장한다.
+    static func importImageData(_ data: Data, name: String = "pasted") -> String? {
+        guard let rep = NSBitmapImageRep(data: data) ?? NSImage(data: data)?
+                .tiffRepresentation.flatMap({ NSBitmapImageRep(data: $0) }),
+              let png = rep.representation(using: .png, properties: [:]) else { return nil }
+        try? FileManager.default.createDirectory(at: assetsURL, withIntermediateDirectories: true)
+        let target = uniqueAssetURL(base: name, ext: "png")
+        do {
+            try png.write(to: target, options: .atomic)
+            return relativePath(target)
+        } catch {
+            return nil
+        }
+    }
+
+    private static let imageDataTypes: [NSPasteboard.PasteboardType] = [
+        .png, .tiff, NSPasteboard.PasteboardType("public.jpeg"), NSPasteboard.PasteboardType("public.heic")
+    ]
+
+    private static func imageFileURLs(in pb: NSPasteboard) -> [URL] {
+        let urls = pb.readObjects(forClasses: [NSURL.self],
+                                  options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        return urls.filter { imageExtensions.contains($0.pathExtension.lowercased()) }
+    }
+
+    private static func webImageURL(in pb: NSPasteboard) -> String? {
+        let candidates = [pb.string(forType: .URL), pb.string(forType: .string)].compactMap { $0 }
+        for raw in candidates {
+            let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isRemote(s), !s.contains("\n"), let url = URL(string: s) else { continue }
+            if imageExtensions.contains(url.pathExtension.lowercased()) { return s }
+        }
+        return nil
+    }
+
+    /// 붙여넣기·드래그로 이미지가 들어올 수 있는 내용인지(실제로 복사하지는 않는다).
+    static func pasteboardHasImage(_ pb: NSPasteboard) -> Bool {
+        if !imageFileURLs(in: pb).isEmpty { return true }
+        if webImageURL(in: pb) != nil { return true }
+        return imageDataWins(pb)
+    }
+
+    /// 그림 데이터와 글자가 함께 있으면 글자를 우선한다 — 워드·노션에서 복사한 문단에도
+    /// 그림 표현이 같이 실려 오는데, 그걸 그림으로 붙이면 글을 붙여넣을 수 없게 된다.
+    /// 글자가 웹 주소 하나뿐이면(브라우저에서 그림을 끌어온 경우) 그림으로 본다.
+    private static func imageDataWins(_ pb: NSPasteboard) -> Bool {
+        guard pb.availableType(from: imageDataTypes) != nil else { return false }
+        guard let text = pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else { return true }
+        return isRemote(text) && !text.contains(where: { $0.isWhitespace })
+    }
+
+    /// 대본에 넣을 이미지 줄들. 이미지가 아니면 nil — 호출한 쪽이 평소처럼 글자를 붙여넣는다.
+    static func markdownLines(for pb: NSPasteboard) -> [String]? {
+        let files = imageFileURLs(in: pb)
+        if !files.isEmpty {
+            let paths = files.compactMap { file -> String? in
+                guard let rel = importImage(fileURL: file) else { return nil }
+                return "![\(file.deletingPathExtension().lastPathComponent)](\(rel))"
+            }
+            return paths.isEmpty ? nil : paths
+        }
+        if imageDataWins(pb), let type = pb.availableType(from: imageDataTypes),
+           let data = pb.data(forType: type), let rel = importImageData(data) {
+            return ["![](\(rel))"]
+        }
+        if let web = webImageURL(in: pb) {
+            return ["![](\(web))"]
+        }
+        return nil
+    }
+}
+
+extension NSAttributedString.Key {
+    /// 자동 스크롤을 멈출 초. `[멈춤 3초]` 큐 칩에 붙는다.
+    static let shadowCuePause = NSAttributedString.Key("ShadowCuePause")
+    /// 복사할 때 이 범위 대신 쓸 글자. 이미지(첨부 문자 U+FFFC)를 `[이미지: 설명]` 으로 바꾼다.
+    static let shadowCueCopyText = NSAttributedString.Key("ShadowCueCopyText")
+}
+
 // MARK: - Global Hotkey Manager
 class HotkeyManager {
     static let shared = HotkeyManager()
@@ -1846,7 +2119,8 @@ final class PrompterOverlayView: NSView {
     private var cheatSheetHideWork: DispatchWorkItem?
 
     /// 화면 높이에서 시선 밴드가 놓이는 위치(0=맨 위, 1=맨 아래).
-    private let bandPosition: CGFloat = 0.38
+    static let bandPosition: CGFloat = 0.38
+    private var bandPosition: CGFloat { Self.bandPosition }
     private let fadeHeight: CGFloat = 64
 
     var accentColor: NSColor = .white { didSet { applyColors() } }
@@ -2181,10 +2455,94 @@ final class ClosureButton: NSButton {
     @objc private func fire() { handler() }
 }
 
+// MARK: - Prompter Text View (선택·복사 옵션, v1.5)
+
+/// 프롬프터 본문. 평소에는 선택 불가(읽기 전용 화면)이고, 설정에서 켜면 드래그로 골라 복사할 수 있다.
+final class PrompterTextView: NSTextView {
+    /// 우클릭 메뉴는 **별도 창**이라 `sharingType = .none` 보호를 받지 못한다.
+    /// 녹화 중 실수로 우클릭하면 메뉴가 영상에 찍히므로 아예 띄우지 않는다.
+    override func menu(for event: NSEvent) -> NSMenu? { nil }
+
+    /// 비활성 패널(`becomesKeyOnlyIfNeeded`)이 선택 중에만 키 창이 되게 한다 — ⌘C 가 여기로 와야 한다.
+    override var needsPanelToBecomeKey: Bool { isSelectable }
+
+    /// 선택이 켜져 있으면 끌기는 글자 선택이 된다. 창은 ⌘ 를 누른 채 끌어서 옮긴다.
+    override func mouseDown(with event: NSEvent) {
+        if isSelectable, event.modifierFlags.contains(.command), let window {
+            window.performDrag(with: event)
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    /// RTF 로 내보내면 이미지 첨부·표 블록·큐 칩 배경까지 딸려 가서 받는 쪽이 지저분해진다. 글자만 준다.
+    override var writablePasteboardTypes: [NSPasteboard.PasteboardType] { [.string] }
+
+    override func writeSelection(to pboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        guard type == .string else { return false }
+        let text = plainTextOfSelection()
+        guard !text.isEmpty else { return false }
+        return pboard.setString(text, forType: .string)
+    }
+
+    func plainTextOfSelection() -> String {
+        guard let storage = textStorage else { return "" }
+        return selectedRanges.map { $0.rangeValue }.filter { $0.length > 0 }
+            .map { Self.plainText(of: storage, in: $0) }
+            .joined(separator: "\n")
+    }
+
+    /// 첨부 문자(U+FFFC)·꾸밈 글자를 사람이 읽을 글자로 바꾼다.
+    static func plainText(of storage: NSAttributedString, in range: NSRange) -> String {
+        var out = ""
+        storage.enumerateAttribute(.shadowCueCopyText, in: range) { value, sub, _ in
+            if let replacement = value as? String {
+                out += replacement
+            } else {
+                out += (storage.string as NSString).substring(with: sub)
+            }
+        }
+        return out.replacingOccurrences(of: "\u{FFFC}", with: "")
+    }
+}
+
 // MARK: - Prompter View (Optimized with NSTextView)
 class PrompterView: NSView {
     private var scrollView: NSScrollView!
-    private var textView: NSTextView!
+    private var textView: PrompterTextView!
+    private var remoteImageObserver: NSObjectProtocol?
+
+    /// 프롬프터에서 드래그로 글자를 골라 복사할 수 있게 한다(기본 끔 — 끌면 창이 움직이는 게 기본 동작).
+    var allowsTextSelection = false {
+        didSet {
+            guard allowsTextSelection != oldValue else { return }
+            textView?.isSelectable = allowsTextSelection
+            if !allowsTextSelection { textView?.setSelectedRange(NSRange(location: 0, length: 0)) }
+            SettingsStore.shared.update { $0.allowTextSelection = allowsTextSelection }
+        }
+    }
+
+    /// 셀프테스트용 — 렌더 결과를 그대로 본다.
+    var renderedTextForTest: NSAttributedString { textView?.textStorage ?? NSAttributedString() }
+    var textViewForTest: PrompterTextView? { textView }
+
+    /// 자동 스크롤을 멈출 지점. (문자 위치, 초) — parseMarkdown 이 채운다.
+    private(set) var pauseCueAnchors: [(index: Int, seconds: Double)] = []
+    private var cachedPauseCues: [(y: CGFloat, seconds: Double)]?
+
+    /// 멈춤 큐의 문서 좌표(위에서부터 px)와 초. 레이아웃이 바뀌면 다시 계산한다.
+    var pauseCuePositions: [(y: CGFloat, seconds: Double)] {
+        if let cached = cachedPauseCues { return cached }
+        let positions = pauseCueAnchors.compactMap { anchor -> (y: CGFloat, seconds: Double)? in
+            guard let y = documentY(forCharacterIndex: anchor.index) else { return nil }
+            return (y, anchor.seconds)
+        }
+        cachedPauseCues = positions
+        return positions
+    }
+
+    /// 읽는 줄(시선 밴드)이 화면 위에서 몇 px 지점인지. 멈춤 큐는 이 줄에 닿을 때 걸린다.
+    var readingLineOffset: CGFloat { bounds.height * PrompterOverlayView.bandPosition }
     private var cachedTotalHeight: CGFloat = 0
     private var scrollerHideTimer: Timer?
     let overlay = PrompterOverlayView()
@@ -2409,7 +2767,7 @@ class PrompterView: NSView {
         scrollView.verticalScroller?.alphaValue = 0
 
         // Create text view with proper setup
-        textView = NSTextView(frame: NSRect(x: 0, y: 0, width: bounds.width, height: bounds.height))
+        textView = PrompterTextView(frame: NSRect(x: 0, y: 0, width: bounds.width, height: bounds.height))
         textView.minSize = NSSize(width: 0, height: 0)
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         textView.isVerticallyResizable = true
@@ -2420,7 +2778,7 @@ class PrompterView: NSView {
         textView.textContainerInset = NSSize(width: 20, height: 20)
 
         textView.isEditable = false
-        textView.isSelectable = false
+        textView.isSelectable = allowsTextSelection
         textView.drawsBackground = false
         textView.backgroundColor = .clear
 
@@ -2443,6 +2801,17 @@ class PrompterView: NSView {
         // 조작 바는 오버레이보다 위. 이건 클릭을 받아야 하므로 hitTest 를 막지 않는다.
         addSubview(controlStrip)
         layoutControlStrip()
+
+        // 웹 이미지가 다 받아지면 자리표시 글자를 그림으로 바꾼다(읽던 위치는 유지).
+        remoteImageObserver = NotificationCenter.default.addObserver(
+            forName: ScriptMedia.didFinishRemoteLoad, object: nil, queue: .main) { [weak self] note in
+            guard let self, let source = note.object as? String, self.text.contains(source) else { return }
+            self.updateTextContent(preserveScroll: true)
+        }
+    }
+
+    deinit {
+        if let remoteImageObserver { NotificationCenter.default.removeObserver(remoteImageObserver) }
     }
 
     private func layoutControlStrip() {
@@ -2488,7 +2857,38 @@ class PrompterView: NSView {
         headingParagraphStyle.paragraphSpacingBefore = fontSize * 0.4
         headingParagraphStyle.alignment = .left
 
-        for (index, line) in lines.enumerated() {
+        var index = 0
+        while index < lines.count {
+            let line = lines[index]
+            defer { index += 1 }
+
+            // 표: 머리 줄 바로 다음이 구분 줄(|---|)이면 이어지는 `|` 줄을 한 표로 묶는다.
+            if index + 1 < lines.count, let header = Self.tableCells(line),
+               Self.isTableSeparator(lines[index + 1]) {
+                let alignments = Self.tableAlignments(lines[index + 1])
+                var rows = [header]
+                var next = index + 2
+                while next < lines.count, let cells = Self.tableCells(lines[next]) {
+                    rows.append(cells)
+                    next += 1
+                }
+                // 표의 마지막 칸이 줄바꿈으로 끝나므로 줄바꿈을 따로 넣지 않는다.
+                result.append(renderTable(rows: rows, alignments: alignments))
+                index = next - 1
+                continue
+            }
+
+            // 이미지: 줄 전체가 ![설명|폭](경로)
+            if let spec = ScriptMedia.parseImageLine(line) {
+                result.append(renderImage(spec))
+                if index < lines.count - 1 {
+                    result.append(NSAttributedString(string: "\n", attributes: [
+                        .font: bodyFont(size: max(8, fontSize * 0.3), weight: .regular)
+                    ]))
+                }
+                continue
+            }
+
             var processedLine = line
             var lineFont = bodyFont(size: fontSize, weight: .medium)
             var lineColor = textColor
@@ -2585,7 +2985,138 @@ class PrompterView: NSView {
         }
 
         sectionAnchors = anchors
+
+        var pauses: [(index: Int, seconds: Double)] = []
+        result.enumerateAttribute(.shadowCuePause, in: NSRange(location: 0, length: result.length)) { value, range, _ in
+            if let seconds = value as? Double { pauses.append((range.location, seconds)) }
+        }
+        pauseCueAnchors = pauses
+        cachedPauseCues = nil
         return result
+    }
+
+    // MARK: 이미지·표 (v1.5)
+
+    /// 이미지가 쓸 수 있는 가로 폭 — 본문 줄 폭(최대 줄 폭 설정 반영)과 같다.
+    private var imageAvailableWidth: CGFloat {
+        let container = textView?.textContainer
+        let width = container?.containerSize.width ?? (bounds.width - 40)
+        let padding = container?.lineFragmentPadding ?? 5
+        return max(40, width - padding * 2)
+    }
+
+    private func renderImage(_ spec: ScriptMedia.ImageSpec) -> NSAttributedString {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        style.paragraphSpacingBefore = fontSize * 0.3
+        style.paragraphSpacing = fontSize * 0.3
+        let copyText = spec.alt.isEmpty ? "[이미지]" : "[이미지: \(spec.alt)]"
+
+        func placeholder(_ message: String) -> NSAttributedString {
+            NSAttributedString(string: message, attributes: [
+                .font: NSFont.systemFont(ofSize: max(11, fontSize * 0.5), weight: .regular),
+                .foregroundColor: textColor.withAlphaComponent(0.5),
+                .paragraphStyle: style,
+                .shadowCueCopyText: copyText
+            ])
+        }
+
+        switch ScriptMedia.image(for: spec.source) {
+        case .ready(let image):
+            let available = imageAvailableWidth
+            var width: CGFloat
+            switch spec.width {
+            case .points(let value)?: width = min(value, available)
+            case .percent(let value)?: width = available * value / 100
+            case nil: width = available
+            }
+            var height = width * image.size.height / max(1, image.size.width)
+            // 화면보다 긴 그림이 읽던 줄을 통째로 밀어내지 않게 높이를 화면의 80% 로 묶는다.
+            let maxHeight = max(80, bounds.height * 0.8)
+            if height > maxHeight {
+                width *= maxHeight / height
+                height = maxHeight
+            }
+            let attachment = NSTextAttachment()
+            attachment.image = image
+            attachment.bounds = CGRect(x: 0, y: 0, width: width.rounded(), height: height.rounded())
+            let out = NSMutableAttributedString(attachment: attachment)
+            out.addAttributes([.paragraphStyle: style, .shadowCueCopyText: copyText],
+                              range: NSRange(location: 0, length: out.length))
+            return out
+        case .loading:
+            return placeholder("🖼 불러오는 중… \(spec.source)")
+        case .missing:
+            return placeholder("🖼 파일 없음: \(spec.source)")
+        case .failed:
+            return placeholder("🖼 열 수 없음: \(spec.source)")
+        }
+    }
+
+    /// NSTextTable 로 그린다 — 칸 폭 계산·줄바꿈·테두리를 AppKit 이 해 주고, 표가 창보다 넓으면 칸 안에서 접힌다.
+    private func renderTable(rows: [[String]], alignments: [NSTextAlignment]) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        let columns = max(1, rows.map(\.count).max() ?? 1)
+        let table = NSTextTable()
+        table.numberOfColumns = columns
+        table.layoutAlgorithm = .automaticLayoutAlgorithm
+        table.collapsesBorders = true
+        table.hidesEmptyCells = false
+        table.setContentWidth(100, type: .percentageValueType)
+
+        let cellFont = bodyFont(size: fontSize * 0.85, weight: .medium)
+        let headFont = bodyFont(size: fontSize * 0.85, weight: .bold)
+        for (r, row) in rows.enumerated() {
+            for c in 0..<columns {
+                let block = NSTextTableBlock(table: table, startingRow: r, rowSpan: 1,
+                                             startingColumn: c, columnSpan: 1)
+                block.setWidth(1, type: .absoluteValueType, for: .border)
+                block.setBorderColor(textColor.withAlphaComponent(0.35))
+                block.setWidth(max(4, fontSize * 0.25), type: .absoluteValueType, for: .padding)
+                if r == 0 { block.backgroundColor = textColor.withAlphaComponent(0.1) }
+
+                let style = NSMutableParagraphStyle()
+                style.textBlocks = [block]
+                style.alignment = c < alignments.count ? alignments[c] : .left
+                style.lineHeightMultiple = min(lineHeight, 1.2)
+
+                let text = c < row.count ? row[c] : ""
+                let cell = NSMutableAttributedString(attributedString:
+                    Self.processInlineMarkdown(text, baseFont: r == 0 ? headFont : cellFont, baseColor: textColor))
+                // 복사하면 칸은 탭, 줄은 줄바꿈 — 스프레드시트에 그대로 붙는다.
+                var endAttributes: [NSAttributedString.Key: Any] = [.font: cellFont, .foregroundColor: textColor]
+                if c < columns - 1 { endAttributes[.shadowCueCopyText] = "\t" }
+                cell.append(NSAttributedString(string: "\n", attributes: endAttributes))
+                cell.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: cell.length))
+                out.append(cell)
+            }
+        }
+        return out
+    }
+
+    /// `| a | b |` 줄의 칸들. 표 줄이 아니면 nil. `\|` 는 칸 안의 글자 | 로 둔다.
+    static func tableCells(_ line: String) -> [String]? {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("|"), trimmed.count >= 2 else { return nil }
+        var body = String(trimmed.dropFirst())
+        if body.hasSuffix("|") && !body.hasSuffix("\\|") { body = String(body.dropLast()) }
+        let guardChar = "\u{E000}"
+        body = body.replacingOccurrences(of: "\\|", with: guardChar)
+        return body.components(separatedBy: "|").map {
+            $0.replacingOccurrences(of: guardChar, with: "|").trimmingCharacters(in: .whitespaces)
+        }
+    }
+
+    static func isTableSeparator(_ line: String) -> Bool {
+        guard let cells = tableCells(line), !cells.isEmpty else { return false }
+        return cells.allSatisfy { $0.range(of: #"^:?-+:?$"#, options: .regularExpression) != nil }
+    }
+
+    static func tableAlignments(_ line: String) -> [NSTextAlignment] {
+        (tableCells(line) ?? []).map { cell in
+            let left = cell.hasPrefix(":"), right = cell.hasSuffix(":")
+            return left && right ? .center : (right ? .right : .left)
+        }
     }
 
     // MARK: 섹션 점프
@@ -2659,9 +3190,7 @@ class PrompterView: NSView {
             }
 
             let matchedText = String(remaining[match.range])
-            let delimiter = match.kind.delimiterLength
-            let content = String(matchedText.dropFirst(delimiter).dropLast(delimiter))
-            result.append(match.kind.attributedString(content, baseFont: baseFont, baseColor: baseColor))
+            result.append(match.kind.render(matchedText, baseFont: baseFont, baseColor: baseColor))
 
             remaining = String(remaining[match.range.upperBound...])
         }
@@ -2679,30 +3208,33 @@ class PrompterView: NSView {
 
     enum InlineKind {
         case code, bold, strike, italic
+        // v1.5
+        case highlight   // ==형광펜==
+        case color       // {빨강}글자{/}
+        case note        // %% 연출 메모 %%
+        case pause       // [멈춤 3초]
+        case cue         // [화면 전환: 슬라이드 5]
 
-        var delimiterLength: Int {
-            switch self {
-            case .code, .italic: return 1
-            case .bold, .strike: return 2
-            }
+        private static func strip(_ text: String, _ n: Int) -> String {
+            String(text.dropFirst(n).dropLast(n))
         }
 
-        func attributedString(_ content: String, baseFont: NSFont, baseColor: NSColor) -> NSAttributedString {
+        func render(_ matched: String, baseFont: NSFont, baseColor: NSColor) -> NSAttributedString {
             switch self {
             case .code:
                 let font = NSFont.monospacedSystemFont(ofSize: baseFont.pointSize * 0.9, weight: .regular)
-                return NSAttributedString(string: content, attributes: [
+                return NSAttributedString(string: Self.strip(matched, 1), attributes: [
                     .font: font,
                     .foregroundColor: baseColor,
                     .backgroundColor: baseColor.withAlphaComponent(0.15)
                 ])
             case .bold:
-                return NSAttributedString(string: content, attributes: [
+                return NSAttributedString(string: Self.strip(matched, 2), attributes: [
                     .font: NSFont.systemFont(ofSize: baseFont.pointSize, weight: .bold),
                     .foregroundColor: baseColor
                 ])
             case .strike:
-                return NSAttributedString(string: content, attributes: [
+                return NSAttributedString(string: Self.strip(matched, 2), attributes: [
                     .font: baseFont,
                     .foregroundColor: baseColor,
                     .strikethroughStyle: NSUnderlineStyle.single.rawValue
@@ -2710,21 +3242,113 @@ class PrompterView: NSView {
             case .italic:
                 let font = NSFont(descriptor: baseFont.fontDescriptor.withSymbolicTraits(.italic),
                                   size: baseFont.pointSize) ?? baseFont
-                return NSAttributedString(string: content, attributes: [
+                return NSAttributedString(string: Self.strip(matched, 1), attributes: [
                     .font: font,
                     .foregroundColor: baseColor
+                ])
+            case .highlight:
+                // 안쪽의 **굵게** 등도 살린다.
+                let inner = NSMutableAttributedString(attributedString:
+                    PrompterView.processInlineMarkdown(Self.strip(matched, 2), baseFont: baseFont, baseColor: baseColor))
+                inner.addAttribute(.backgroundColor, value: PrompterView.highlightColor,
+                                   range: NSRange(location: 0, length: inner.length))
+                return inner
+            case .color:
+                guard let close = matched.range(of: "}") else {
+                    return NSAttributedString(string: matched, attributes: [.font: baseFont, .foregroundColor: baseColor])
+                }
+                let name = String(matched[matched.index(after: matched.startIndex)..<close.lowerBound])
+                let body = String(matched[close.upperBound...].dropLast(3))   // "{/}"
+                let color = PrompterView.namedColor(name) ?? baseColor
+                return PrompterView.processInlineMarkdown(body, baseFont: baseFont, baseColor: color)
+            case .note:
+                let body = Self.strip(matched, 2).trimmingCharacters(in: .whitespaces)
+                let size = max(11, baseFont.pointSize * 0.6)
+                let font = NSFont(descriptor: NSFont.systemFont(ofSize: size).fontDescriptor.withSymbolicTraits(.italic),
+                                  size: size) ?? NSFont.systemFont(ofSize: size)
+                return NSAttributedString(string: "✎ " + body, attributes: [
+                    .font: font,
+                    .foregroundColor: baseColor.withAlphaComponent(0.55)
+                ])
+            case .pause:
+                let seconds = PrompterView.pauseSeconds(in: matched) ?? 0
+                let label = seconds == seconds.rounded() ? "\(Int(seconds))" : String(format: "%.1f", seconds)
+                return NSAttributedString(string: " ⏸ \(label)초 ", attributes: [
+                    .font: NSFont.systemFont(ofSize: max(11, baseFont.pointSize * 0.7), weight: .semibold),
+                    .foregroundColor: baseColor,
+                    .backgroundColor: NSColor.systemOrange.withAlphaComponent(0.4),
+                    .shadowCuePause: seconds,
+                    .shadowCueCopyText: matched
+                ])
+            case .cue:
+                let body = Self.strip(matched, 1)
+                var text = body
+                if let colon = body.firstIndex(of: ":") {
+                    let label = body[..<colon].trimmingCharacters(in: .whitespaces)
+                    let value = body[body.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                    text = value.isEmpty ? label : "\(label) · \(value)"
+                }
+                return NSAttributedString(string: " ▶ \(text) ", attributes: [
+                    .font: NSFont.systemFont(ofSize: max(11, baseFont.pointSize * 0.7), weight: .semibold),
+                    .foregroundColor: baseColor,
+                    .backgroundColor: NSColor.systemTeal.withAlphaComponent(0.4),
+                    .shadowCueCopyText: matched
                 ])
             }
         }
     }
 
-    /// 코드 스팬을 먼저 두어 동률일 때 백틱 안의 별표가 보호되게 한다.
-    private static let inlinePatterns: [(kind: InlineKind, pattern: String)] = [
-        (.code,   #"`(.+?)`"#),
-        (.bold,   #"\*\*(.+?)\*\*"#),
-        (.strike, #"~~(.+?)~~"#),
-        (.italic, #"\*(.+?)\*"#),
+    static let highlightColor = NSColor.systemYellow.withAlphaComponent(0.45)
+
+    /// `{이름}` 에 쓸 수 있는 색. 한국어·영어 둘 다 받는다.
+    static let colorNames: [String: NSColor] = [
+        "빨강": .systemRed, "빨간": .systemRed, "red": .systemRed,
+        "주황": .systemOrange, "orange": .systemOrange,
+        "노랑": .systemYellow, "노란": .systemYellow, "yellow": .systemYellow,
+        "초록": .systemGreen, "green": .systemGreen,
+        "파랑": .systemBlue, "파란": .systemBlue, "blue": .systemBlue,
+        "하늘": .systemTeal, "teal": .systemTeal,
+        "보라": .systemPurple, "purple": .systemPurple,
+        "분홍": .systemPink, "pink": .systemPink,
+        "회색": .systemGray, "gray": .systemGray, "grey": .systemGray,
+        "흰": .white, "하양": .white, "white": .white,
+        "검정": .black, "black": .black,
     ]
+
+    static func namedColor(_ raw: String) -> NSColor? {
+        let name = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        if let color = colorNames[name] { return color }
+        guard name.hasPrefix("#"), name.count == 7, let value = UInt32(name.dropFirst(), radix: 16) else { return nil }
+        return NSColor(srgbRed: CGFloat((value >> 16) & 0xff) / 255,
+                       green: CGFloat((value >> 8) & 0xff) / 255,
+                       blue: CGFloat(value & 0xff) / 255, alpha: 1)
+    }
+
+    /// `[멈춤 3초]` 에서 초를 꺼낸다.
+    static func pauseSeconds(in text: String) -> Double? {
+        guard let range = text.range(of: #"\d+(?:\.\d+)?"#, options: .regularExpression) else { return nil }
+        return Double(text[range])
+    }
+
+    /// 코드 스팬을 먼저 두어 동률일 때 백틱 안의 별표가 보호되게 한다.
+    ///
+    /// v1.5 큐 문법은 평범한 괄호 글(`[참고]`)과 헷갈리지 않게 좁게 잡았다:
+    /// 멈춤은 `[멈춤 N초]` 꼴만, 일반 큐는 `[이름: 내용]` 처럼 **콜론이 있는 것**만 칩이 된다.
+    private static let inlinePatterns: [(kind: InlineKind, pattern: String)] = {
+        let names = colorNames.keys.sorted { $0.count > $1.count }
+            .map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
+        return [
+            (.code,      #"`(.+?)`"#),
+            (.bold,      #"\*\*(.+?)\*\*"#),
+            (.strike,    #"~~(.+?)~~"#),
+            (.italic,    #"\*(.+?)\*"#),
+            (.highlight, #"==(.+?)=="#),
+            (.color,     #"(?i)\{(?:"# + names + #"|#[0-9a-f]{6})\}(.+?)\{/\}"#),
+            (.note,      #"%%(.+?)%%"#),
+            (.pause,     #"(?i)\[\s*(?:멈춤|정지|쉼|pause)\s*\d+(?:\.\d+)?\s*(?:초|s|sec)?\s*\]"#),
+            (.cue,       #"\[[^\[\]:\n]{1,20}:[^\[\]\n]*\](?!\()"#),
+        ]
+    }()
 
     /// - Parameter preserveScroll: 읽던 위치를 비율로 유지할지. 새 대본을 넣을 때만 false.
     ///
@@ -2851,6 +3475,75 @@ class FineUndoTextView: NSTextView {
             }
         }
         return super.shouldChangeText(in: affectedCharRange, replacementString: replacementString)
+    }
+
+    // MARK: 이미지 붙여넣기·드래그 (v1.5)
+
+    /// 그림을 붙여넣거나 끌어 놓으면 assets/ 로 복사하고 `![](assets/…)` 줄을 넣는다.
+    /// 그림이 아니면 평소처럼 글자를 붙여넣는다.
+    override func paste(_ sender: Any?) {
+        if insertImages(from: .general, at: nil) { return }
+        super.paste(sender)
+    }
+
+    override var acceptableDragTypes: [NSPasteboard.PasteboardType] {
+        var types = super.acceptableDragTypes
+        for extra in [NSPasteboard.PasteboardType.fileURL, .png, .tiff, .URL] where !types.contains(extra) {
+            types.append(extra)
+        }
+        return types
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if isEditable, ScriptMedia.pasteboardHasImage(sender.draggingPasteboard) { return .copy }
+        return super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if isEditable, ScriptMedia.pasteboardHasImage(sender.draggingPasteboard) {
+            // 놓을 자리에 삽입점을 보여 준다.
+            let point = convert(sender.draggingLocation, from: nil)
+            setSelectedRange(NSRange(location: characterIndexForInsertion(at: point), length: 0))
+            return .copy
+        }
+        return super.draggingUpdated(sender)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        if isEditable, ScriptMedia.pasteboardHasImage(sender.draggingPasteboard) {
+            let point = convert(sender.draggingLocation, from: nil)
+            let index = characterIndexForInsertion(at: point)
+            if insertImages(from: sender.draggingPasteboard, at: NSRange(location: index, length: 0)) {
+                window?.makeFirstResponder(self)
+                return true
+            }
+        }
+        return super.performDragOperation(sender)
+    }
+
+    /// 이미지 줄을 **자기 줄에** 넣는다(앞뒤 글과 같은 줄이면 렌더러가 이미지로 보지 않는다).
+    /// `insertText` 를 거치므로 실행 취소·자동 저장(textDidChange)이 평소 입력과 똑같이 동작한다.
+    @discardableResult
+    func insertImages(from pasteboard: NSPasteboard, at range: NSRange?) -> Bool {
+        guard isEditable, let lines = ScriptMedia.markdownLines(for: pasteboard) else { return false }
+        let ns = string as NSString
+        var target = range ?? selectedRange()
+        target.location = min(target.location, ns.length)
+        target.length = min(target.length, ns.length - target.location)
+
+        var insertion = lines.joined(separator: "\n")
+        let newline = unichar(10)
+        if target.location > 0, ns.character(at: target.location - 1) != newline {
+            insertion = "\n" + insertion
+        }
+        let end = target.location + target.length
+        if end >= ns.length || ns.character(at: end) != newline {
+            insertion += "\n"
+        }
+        breakUndoCoalescing()
+        insertText(insertion, replacementRange: target)
+        breakUndoCoalescing()
+        return true
     }
 
     func setupInitialText(_ text: String) {
@@ -3170,6 +3863,14 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
         mirrorV.state = prompterController.prompterView.mirrorVertical ? .on : .off
         mirrorV.frame = NSRect(x: leftMargin + 210, y: yOffset, width: 160, height: 20)
         contentView.addSubview(mirrorV)
+        yOffset -= 28
+
+        // 프롬프터 글자 선택·복사 (v1.5)
+        let selectable = NSButton(checkboxWithTitle: "프롬프터에서 드래그로 선택·복사 (창 이동은 ⌘+드래그)",
+                                  target: self, action: #selector(textSelectionToggled(_:)))
+        selectable.state = prompterController.prompterView.allowsTextSelection ? .on : .off
+        selectable.frame = NSRect(x: leftMargin, y: yOffset, width: 400, height: 20)
+        contentView.addSubview(selectable)
         yOffset -= 35
 
         // 목표 시간 -> 속도 역산
@@ -3388,6 +4089,12 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     @objc func mirrorVerticalToggled(_ sender: NSButton) {
         prompterController?.prompterView.mirrorVertical = (sender.state == .on)
+    }
+
+    @objc func textSelectionToggled(_ sender: NSButton) {
+        let on = sender.state == .on
+        prompterController?.prompterView.allowsTextSelection = on
+        prompterController?.prompterView.overlay.showToast(on ? "선택·복사 켬 — 창 이동은 ⌘+드래그" : "선택·복사 끔")
     }
 
     /// "이 대본을 N분에 읽는다"에서 스크롤 속도를 거꾸로 구한다.
@@ -4950,6 +5657,7 @@ class PrompterWindowController: NSWindowController, NSWindowDelegate {
         prompterView.overlay.showsFocusBand = settings.showFocusBand
         prompterView.mirrorHorizontal = settings.mirrorHorizontal
         prompterView.mirrorVertical = settings.mirrorVertical
+        prompterView.allowsTextSelection = settings.allowTextSelection
         scrollSpeed = CGFloat(settings.scrollSpeed)
         countdownEnabled = settings.countdownEnabled
 
@@ -4999,7 +5707,10 @@ class PrompterWindowController: NSWindowController, NSWindowDelegate {
         prompterView.autoresizingMask = [.width, .height]
         // 대본은 AppDelegate 가 ScriptStore 에서 읽어 마지막에 넣는다(재파싱이 한 번만 일어나도록).
         window.contentView?.addSubview(prompterView)
+        // 선택·복사를 켰을 때 ⌘C 가 먹게 한다(.accessory 앱은 메뉴 키 등가물이 안 올 수 있다).
+        prompterEditKeys = EditKeyFallback(window: { [weak self] in self?.window })
     }
+    private var prompterEditKeys: EditKeyFallback?
 
     // MARK: 대본
 
@@ -5258,6 +5969,18 @@ class PrompterWindowController: NSWindowController, NSWindowDelegate {
     }
     private var countdownWork: [DispatchWorkItem] = []
 
+    /// `[멈춤 N초]` 로 서 있는 중이면 다시 흐를 시각.
+    private var cuePauseUntil: CFTimeInterval?
+
+    /// 읽는 줄이 old → new 로 내려가는 사이에 지나친 첫 멈춤 큐.
+    /// 구간을 (old, new] 로 잡아서, 멈췄다 다시 출발할 때 같은 큐에 또 걸리지 않고
+    /// 위로 되감아 다시 읽으면 다시 걸린다(별도 "이미 멈춤" 기록이 필요 없다).
+    static func crossedPauseCue(from old: CGFloat, to new: CGFloat,
+                                in cues: [(y: CGFloat, seconds: Double)]) -> (y: CGFloat, seconds: Double)? {
+        guard new > old else { return nil }
+        return cues.first { $0.y > old && $0.y <= new && $0.seconds > 0 }
+    }
+
     private func cancelCountdown() {
         countdownWork.forEach { $0.cancel() }
         countdownWork.removeAll()
@@ -5294,6 +6017,7 @@ class PrompterWindowController: NSWindowController, NSWindowDelegate {
             prompterView.overlay.showToast("▶︎ 재생")
         } else {
             cancelCountdown()
+            cuePauseUntil = nil
             stopScrolling()
             prompterView.overlay.remainingSeconds = nil
             prompterView.overlay.showToast("⏸ 일시정지")
@@ -5308,7 +6032,11 @@ class PrompterWindowController: NSWindowController, NSWindowDelegate {
             prompterView.overlay.remainingSeconds = nil
             return
         }
-        prompterView.overlay.remainingSeconds = Double(remaining / scrollSpeed)
+        // 앞으로 남은 멈춤 큐의 초도 더한다(목표 시간에 맞출 때 어긋나지 않도록).
+        let readLine = prompterView.scrollOffset + prompterView.readingLineOffset
+        let pausesAhead = prompterView.pauseCuePositions.filter { $0.y > readLine }.reduce(0) { $0 + $1.seconds }
+        let pausing = cuePauseUntil.map { max(0, $0 - CACurrentMediaTime()) } ?? 0
+        prompterView.overlay.remainingSeconds = Double(remaining / scrollSpeed) + pausesAhead + pausing
     }
 
     private func startScrolling() {
@@ -5334,8 +6062,30 @@ class PrompterWindowController: NSWindowController, NSWindowDelegate {
         let dt = min(now - lastTick, 0.25)
         lastTick = now
 
+        if let until = cuePauseUntil {
+            if now < until {
+                updateRemainingTime()
+                return
+            }
+            cuePauseUntil = nil
+            prompterView.overlay.showToast("▶︎ 계속")
+        }
+
         let limit = maxScrollOffset
+        let before = prompterView.scrollOffset
         prompterView.scrollOffset += scrollSpeed * CGFloat(dt)
+
+        // 멈춤 큐가 읽는 줄(시선 밴드)에 닿으면 그 자리에 세운다.
+        let band = prompterView.readingLineOffset
+        if let cue = Self.crossedPauseCue(from: before + band, to: prompterView.scrollOffset + band,
+                                          in: prompterView.pauseCuePositions) {
+            prompterView.scrollOffset = max(0, cue.y - band)
+            cuePauseUntil = now + cue.seconds
+            let label = cue.seconds == cue.seconds.rounded() ? "\(Int(cue.seconds))" : String(format: "%.1f", cue.seconds)
+            prompterView.overlay.showToast("⏸ \(label)초")
+            updateRemainingTime()
+            return
+        }
 
         if prompterView.scrollOffset >= limit - 0.5 {
             prompterView.scrollOffset = limit
@@ -7756,6 +8506,195 @@ func runBoardSidebarSelfTest() -> Bool {
     return ok
 }
 
+// MARK: - v1.5 셀프테스트 (이미지·표·큐·강조·메모·선택 복사)
+
+private func makeTestPNG(width: Int, height: Int, color: NSColor) -> Data {
+    let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                               bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                               colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    color.setFill()
+    NSRect(x: 0, y: 0, width: width, height: height).fill()
+    NSGraphicsContext.restoreGraphicsState()
+    return rep.representation(using: .png, properties: [:])!
+}
+
+func runMediaSelfTest() -> Bool {
+    var ok = true
+    func check(_ label: String, _ condition: Bool) {
+        print("\(condition ? "PASS" : "FAIL") \(label)")
+        if !condition { ok = false }
+    }
+    guard resetSupportDirForTest() else {
+        print("FAIL 미디어: 격리 디렉터리 없음 — 사용자 대본을 건드리지 않도록 중단")
+        return false
+    }
+
+    // 1) 이미지 줄 문법
+    let a = ScriptMedia.parseImageLine("![로고|300](assets/a.png)")
+    check("이미지 문법: 설명·폭·경로", a == ScriptMedia.ImageSpec(alt: "로고", source: "assets/a.png", width: .points(300)))
+    check("이미지 문법: 퍼센트 폭", ScriptMedia.parseImageLine("![|50%](x.png)")?.width == .percent(50))
+    check("이미지 문법: 공백 경로 <…>",
+          ScriptMedia.parseImageLine("![](</Users/me/My Pics/a.png>)")?.source == "/Users/me/My Pics/a.png")
+    check("이미지 문법: 문장 중간은 글자로", ScriptMedia.parseImageLine("설명 ![a](b.png) 끝") == nil)
+    check("이미지 문법: 설명 속 | 는 폭이 아니면 유지",
+          ScriptMedia.parseImageLine("![A|B](c.png)")?.alt == "A|B")
+
+    // 2) 경로 해석
+    check("경로: assets/ 상대 경로는 저장소 기준",
+          ScriptMedia.resolve("assets/x.png")?.path == ScriptStore.baseURL.appendingPathComponent("assets/x.png").path)
+    check("경로: 웹 주소는 캐시 파일",
+          ScriptMedia.resolve("https://example.com/a.png")?.deletingLastPathComponent().path == ScriptMedia.remoteCacheURL.path)
+
+    // 3) 가져오기 — 파일·데이터·웹 주소·글자
+    let png = makeTestPNG(width: 40, height: 20, color: .systemRed)
+    let srcDir = ScriptStore.baseURL.appendingPathComponent("src", isDirectory: true)
+    try? FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+    let srcFile = srcDir.appendingPathComponent("my shot.png")
+    try? png.write(to: srcFile)
+
+    let pb = NSPasteboard(name: NSPasteboard.Name("com.shadowcue.selftest.\(getpid())"))
+    pb.clearContents()
+    pb.writeObjects([srcFile as NSURL])
+    let fileLines = ScriptMedia.markdownLines(for: pb)
+    let fileRel = fileLines?.first.flatMap { ScriptMedia.parseImageLine($0)?.source }
+    check("가져오기: 그림 파일 → assets 복사",
+          fileRel?.hasPrefix("assets/my_shot-") == true
+          && FileManager.default.fileExists(atPath: ScriptStore.baseURL.appendingPathComponent(fileRel ?? "-").path))
+
+    pb.clearContents()
+    pb.setData(png, forType: .png)
+    let dataRel = ScriptMedia.markdownLines(for: pb)?.first.flatMap { ScriptMedia.parseImageLine($0)?.source }
+    check("가져오기: 그림 데이터(캡처) → PNG 저장",
+          dataRel.map { FileManager.default.fileExists(atPath: ScriptStore.baseURL.appendingPathComponent($0).path) } == true)
+
+    pb.clearContents()
+    pb.setString("https://example.com/pic.jpg", forType: .string)
+    check("가져오기: 웹 그림 주소 → ![](url)", ScriptMedia.markdownLines(for: pb) == ["![](https://example.com/pic.jpg)"])
+
+    pb.clearContents()
+    pb.setString("그냥 문장", forType: .string)
+    pb.setData(png, forType: .png)
+    check("가져오기: 글자+그림이면 글자 우선(문서 복사)", ScriptMedia.markdownLines(for: pb) == nil)
+
+    // 4) 편집기 삽입 — 자기 줄에, 실행 취소 가능하게
+    let editor = FineUndoTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
+    editor.isEditable = true
+    editor.string = "첫 줄"
+    editor.setSelectedRange(NSRange(location: 2, length: 0))   // "첫 |줄"
+    pb.clearContents()
+    pb.writeObjects([srcFile as NSURL])
+    let inserted = editor.insertImages(from: pb, at: nil)
+    let lines = editor.string.components(separatedBy: "\n")
+    check("편집기: 이미지 줄을 별도 줄로 삽입",
+          inserted && lines.count == 3 && lines[0] == "첫 " && ScriptMedia.parseImageLine(lines[1]) != nil && lines[2] == "줄")
+    editor.isEditable = false
+    check("편집기: 잠긴 상태에선 삽입 안 함", !editor.insertImages(from: pb, at: nil))
+    pb.releaseGlobally()
+
+    // 5) 렌더 — 이미지 첨부·표·큐·강조·색·메모
+    let view = PrompterView(frame: NSRect(x: 0, y: 0, width: 600, height: 760))
+    view.textColor = .white
+    view.fontSize = 24
+    let script = """
+    # 제목
+    ![빨간 사각형|200](\(fileRel ?? "missing.png"))
+    본문 ==형광== 과 {빨강}빨간 **굵게**{/} %%클릭 시연%%
+    [멈춤 2초]
+    [화면 전환: 슬라이드 5] 그리고 [참고] 는 글자
+    | 항목 | 값 |
+    |---|--:|
+    | 매출 | **10** |
+    | 비용 | 3 |
+    끝 줄
+    ![](assets/없는그림.png)
+    """
+    view.setText(script, preserveScroll: false)
+    let out = view.renderedTextForTest
+    let full = NSRange(location: 0, length: out.length)
+
+    var attachmentWidth: CGFloat = 0
+    out.enumerateAttribute(.attachment, in: full) { value, _, _ in
+        if let att = value as? NSTextAttachment, att.image != nil { attachmentWidth = att.bounds.width }
+    }
+    check("렌더: 이미지 첨부 폭 200", attachmentWidth == 200)
+
+    var hasHighlight = false, hasRed = false, hasTable = false
+    out.enumerateAttributes(in: full) { attrs, range, _ in
+        let piece = (out.string as NSString).substring(with: range)
+        if piece.contains("형광"), (attrs[.backgroundColor] as? NSColor) == PrompterView.highlightColor { hasHighlight = true }
+        if piece.contains("빨간"), (attrs[.foregroundColor] as? NSColor) == NSColor.systemRed { hasRed = true }
+        if let style = attrs[.paragraphStyle] as? NSParagraphStyle, !style.textBlocks.isEmpty { hasTable = true }
+    }
+    check("렌더: ==형광==", hasHighlight)
+    check("렌더: {빨강}…{/} (안의 **굵게** 포함)", hasRed && out.string.contains("빨간 굵게"))
+    check("렌더: 표(NSTextTable)", hasTable)
+    check("렌더: 메모 ✎", out.string.contains("✎ 클릭 시연"))
+    check("렌더: 큐 칩", out.string.contains("▶ 화면 전환 · 슬라이드 5"))
+    check("렌더: 콜론 없는 [참고] 는 글자 그대로", out.string.contains("[참고]"))
+    check("렌더: 마크다운 기호 제거", !out.string.contains("==") && !out.string.contains("{/}") && !out.string.contains("%%"))
+    check("렌더: 없는 그림은 자리표시", out.string.contains("🖼 파일 없음: assets/없는그림.png"))
+    check("렌더: 멈춤 큐 1개·2초", view.pauseCueAnchors.count == 1 && view.pauseCueAnchors.first?.seconds == 2)
+    let cues = view.pauseCuePositions
+    check("렌더: 멈춤 큐 좌표가 이미지 아래", cues.count == 1 && (cues.first?.y ?? 0) > 100)
+
+    // 6) 실제 픽셀 — 첨부가 정말 그려지는지(속성만 맞고 안 보이는 경우를 잡는다)
+    view.layoutSubtreeIfNeeded()
+    if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+        view.cacheDisplay(in: view.bounds, to: rep)
+        var redPixels = 0
+        for y in stride(from: 0, to: rep.pixelsHigh, by: 2) {
+            for x in stride(from: 0, to: rep.pixelsWide, by: 2) {
+                if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                   c.redComponent > 0.8, c.greenComponent < 0.4, c.blueComponent < 0.4, c.alphaComponent > 0.5 {
+                    redPixels += 1
+                }
+            }
+        }
+        check("렌더: 이미지 픽셀이 실제로 그려짐 (\(redPixels))", redPixels > 50)
+        // 눈으로 보는 확인용: SHADOWCUE_PREVIEW_PNG 를 주면 검은 바탕에 합성해 저장한다.
+        if let out = ProcessInfo.processInfo.environment["SHADOWCUE_PREVIEW_PNG"], !out.isEmpty {
+            // 캐시 비트맵은 투명 바탕이 흰색으로 나오므로, 미리보기는 검은 글자로 다시 그린다.
+            view.textColor = .black
+            view.layoutSubtreeIfNeeded()
+            if let preview = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                view.cacheDisplay(in: view.bounds, to: preview)
+                try? preview.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
+            }
+            view.textColor = .white
+        }
+    } else {
+        check("렌더: 비트맵 캡처", false)
+    }
+
+    // 7) 멈춤 판정 — (old, new] 구간
+    let list: [(y: CGFloat, seconds: Double)] = [(100, 2), (300, 1)]
+    check("멈춤: 지나치면 걸림", PrompterWindowController.crossedPauseCue(from: 90, to: 110, in: list)?.y == 100)
+    check("멈춤: 선 자리에서 다시 출발하면 안 걸림", PrompterWindowController.crossedPauseCue(from: 100, to: 120, in: list) == nil)
+    check("멈춤: 거꾸로는 안 걸림", PrompterWindowController.crossedPauseCue(from: 120, to: 90, in: list) == nil)
+
+    // 8) 선택·복사 — 기본 끔, 켜면 선택 가능, 복사는 이미지 대신 [이미지: 설명], 표는 탭
+    check("선택: 기본은 끔", view.textViewForTest?.isSelectable == false)
+    view.allowsTextSelection = true
+    check("선택: 켜면 선택 가능", view.textViewForTest?.isSelectable == true)
+    view.textViewForTest?.setSelectedRange(full)
+    let copied = view.textViewForTest?.plainTextOfSelection() ?? ""
+    check("복사: 이미지 자리는 [이미지: 설명]", copied.contains("[이미지: 빨간 사각형]") && !copied.contains("\u{FFFC}"))
+    check("복사: 표는 탭 구분", copied.contains("매출\t10"))
+    check("복사: 큐는 원문", copied.contains("[멈춤 2초]"))
+    check("복사: 우클릭 메뉴 없음(녹화 노출 방지)",
+          view.textViewForTest?.menu(for: NSEvent.mouseEvent(
+              with: .rightMouseDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+              context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!) == nil)
+    view.allowsTextSelection = false
+    check("선택: 끄면 해제", view.textViewForTest?.isSelectable == false)
+
+    print("\(ok ? "PASS" : "FAIL") v1.5 미디어·큐·표·선택 복사")
+    resetSupportDirForTest()
+    return ok
+}
+
 // MARK: - Main
 if CommandLine.arguments.contains("--selftest") {
     _ = NSApplication.shared   // AppKit 뷰 생성에 필요
@@ -7786,7 +8725,8 @@ if CommandLine.arguments.contains("--selftest") {
     let mirrorLayoutOK = runMirrorPersistsLayoutSelfTest()
     let buttonsOK = runWindowButtonsSelfTest()
     let cheatOK = runCheatSheetSelfTest()
-    exit(persistenceOK && layoutOK && mirrorOK && mirrorLayoutOK
+    let mediaOK = runMediaSelfTest()
+    exit(mediaOK && persistenceOK && layoutOK && mirrorOK && mirrorLayoutOK
          && buttonsOK && cheatOK && supportDirOK
          && migrationOK && corruptionOK && decoderOK && crudOK && treeOK
          && libWindowOK && deleteSyncOK && ctxMenuOK && dragDropOK
