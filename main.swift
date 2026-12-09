@@ -1634,6 +1634,31 @@ extension NSAttributedString.Key {
     static let shadowCueCopyText = NSAttributedString.Key("ShadowCueCopyText")
 }
 
+// MARK: - 스텔스 가드
+
+/// 이 앱이 만드는 **모든** 창을 화면 캡처에서 제외한다. AppDelegate 와 `--stealth-probe` 가 같이 쓴다.
+enum StealthGuard {
+    /// 캡처가 실제로 되는지 대조하려고 일부러 보이게 두는 창(--stealth-probe 전용).
+    static let probeControlID = NSUserInterfaceItemIdentifier("ShadowCueStealthProbeControl")
+    private static var observers: [Any] = []
+
+    static func hide(_ window: NSWindow) {
+        guard window.identifier != probeControlID, window.sharingType != .none else { return }
+        window.sharingType = .none
+    }
+
+    static func install() {
+        guard observers.isEmpty else { return }
+        NSColorPanel.shared.sharingType = .none
+        NSFontPanel.shared.sharingType = .none
+
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: NSWindow.didUpdateNotification, object: nil, queue: .main) { note in
+            if let window = note.object as? NSWindow { hide(window) }
+        })
+    }
+}
+
 // MARK: - Global Hotkey Manager
 class HotkeyManager {
     static let shared = HotkeyManager()
@@ -6300,7 +6325,6 @@ class PrompterWindowController: NSWindowController, NSWindowDelegate {
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var prompterController: PrompterWindowController!
     var statusItem: NSStatusItem?
-    private var stealthObserver: Any?
     private var resignObserver: Any?
     private var hotkeyFailureMenuItem: NSMenuItem?
     private var visibilityMenuItem: NSMenuItem?
@@ -6369,17 +6393,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 한계: NSOpenPanel/NSSavePanel 은 별도 프로세스가 그리므로 여기서 강제할 수 없다.
     /// 상태바 아이템도 메뉴바 소속이라 캡처에 남는다(조작 수단이므로 의도된 노출).
     private func installStealthGuard() {
-        NSColorPanel.shared.sharingType = .none
-        NSFontPanel.shared.sharingType = .none
-
-        stealthObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.didUpdateNotification, object: nil, queue: .main
-        ) { note in
-            guard let window = note.object as? NSWindow else { return }
-            if window.sharingType != .none {
-                window.sharingType = .none
-            }
-        }
+        StealthGuard.install()
     }
 
     /// 색인을 신뢰할 수 없을 때만 사용자에게 알린다.
@@ -7000,7 +7014,12 @@ func runSettingsLayoutSelfTest() -> Bool {
     let slack = document.frame.height - (highest - lowest)
     let tight = slack <= 90
 
-    let ok = fits && tight
+    // ★ 스텔스 — 설정 창도 촬영 중에 열린다(속도·글자 크기 조절).
+    // `window?.sharingType == .none` 로 쓰면 `.none` 이 Optional.none(nil) 으로 읽혀 항상 거짓이 된다.
+    let stealth = settings.window?.sharingType == NSWindow.SharingType.none
+    print("\(stealth ? "PASS" : "FAIL") 설정 창 sharingType == .none")
+
+    let ok = fits && tight && stealth
     print("\(ok ? "PASS" : "FAIL") 설정 창 레이아웃 "
           + "(높이 \(Int(document.frame.height)), 컨트롤 \(document.subviews.count)개, "
           + "최하단 y=\(Int(lowest)), 최상단 y=\(Int(highest)), 여백 \(Int(slack)))")
@@ -8695,7 +8714,127 @@ func runMediaSelfTest() -> Bool {
     return ok
 }
 
+// MARK: - 스텔스 실측 (--stealth-probe)
+
+/// 창 하나를 `screencapture -l` 로 찍어 **보이는 픽셀이 있었는지** 돌려준다.
+/// 은닉된 창은 실패하거나 투명한 그림이 나온다.
+private func probeCapture(windowID: Int, to url: URL) -> (captured: Bool, opaque: Int) {
+    try? FileManager.default.removeItem(at: url)
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    task.arguments = ["-x", "-o", "-l\(windowID)", url.path]
+    task.standardError = FileHandle.nullDevice
+    task.standardOutput = FileHandle.nullDevice
+    do { try task.run() } catch { return (false, 0) }
+    task.waitUntilExit()
+    guard let data = try? Data(contentsOf: url), let rep = NSBitmapImageRep(data: data) else { return (false, 0) }
+    var opaque = 0
+    for y in stride(from: 0, to: rep.pixelsHigh, by: 3) {
+        for x in stride(from: 0, to: rep.pixelsWide, by: 3) {
+            if let c = rep.colorAt(x: x, y: y), c.alphaComponent > 0.5 { opaque += 1 }
+        }
+    }
+    return (opaque > 20, opaque)
+}
+
+/// `ShadowCue --stealth-probe` — 앱의 창을 실제로 띄워 `screencapture` 로 찍고, 은닉이 되는지 잰다.
+/// 셀프테스트는 sharingType 값만 보지만, 이건 **OS 가 실제로 픽셀을 빼는지**를 본다(OS 업데이트 회귀 확인용).
+/// 대조창(일부러 보이게 둔 창)이 찍혀야 측정 자체가 유효하다.
+///
+/// 측정은 창 단위(`screencapture -l`)다. 영역 캡처(`-R`)로 "띄움/내림" 을 비교하는 방식도 시도했지만,
+/// 다른 앱이 전체 화면 스페이스에 있으면 대조창조차 영역 캡처에 안 잡혀 판정이 무효였다(2026-12-10).
+func runStealthProbe() -> Int32 {
+    let env = ProcessInfo.processInfo.environment
+    guard let dir = env["SHADOWCUE_SUPPORT_DIR"], !dir.isEmpty,
+          let suite = env["SHADOWCUE_DEFAULTS_SUITE"], !suite.isEmpty else {
+        print("FAIL 격리 환경(SHADOWCUE_SUPPORT_DIR·SHADOWCUE_DEFAULTS_SUITE) 없이 실행하지 않음")
+        return 2
+    }
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    StealthGuard.install()
+    ScriptStore.prepare()
+    let outDir = URL(fileURLWithPath: dir).appendingPathComponent("probe", isDirectory: true)
+    try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+    let prompter = PrompterWindowController()
+    prompter.prompterView.setText("# 스텔스 프로브\n대본 내용이 여기 보입니다", preserveScroll: false)
+    let settings = SettingsWindowController(prompterController: prompter)
+    let library = ScriptLibraryWindowController(prompterController: prompter)
+    let alert = NSAlert()
+    alert.messageText = "프로브 경고창"
+    alert.layout()
+
+    let control = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 160),
+                           styleMask: [.titled], backing: .buffered, defer: false)
+    control.identifier = StealthGuard.probeControlID
+    control.title = "대조창"
+    control.isReleasedWhenClosed = false
+    control.contentView?.wantsLayer = true
+    control.contentView?.layer?.backgroundColor = NSColor.systemGreen.cgColor
+    control.sharingType = .readOnly
+
+    var windows: [(String, NSWindow)] = [("프롬프터", prompter.window!), ("설정 창", settings.window!),
+                                        ("라이브러리 창", library.window!), ("경고창(NSAlert)", alert.window),
+                                        ("컬러 패널", NSColorPanel.shared), ("대조창", control)]
+    // 좌표 계산을 단순하게 하려고 주 화면(메뉴바가 있는 화면)에 띄운다.
+    let visible = NSScreen.screens.first?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    for (i, entry) in windows.enumerated() {
+        entry.1.setFrameOrigin(NSPoint(x: visible.minX + CGFloat(i) * 40, y: visible.minY + CGFloat(i) * 30))
+        // 다른 앱 창 뒤에 가리면 "안 보임" 이 은닉 덕인지 가려서인지 구분할 수 없다. 측정 중에는 모두 맨 위로.
+        entry.1.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2000)
+        // 다른 앱이 전체 화면이면 일반 창은 다른 스페이스로 가서 화면에 없다 — 이것도 "안 보임" 으로 오판된다.
+        entry.1.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        entry.1.orderFrontRegardless()
+    }
+    RunLoop.main.run(until: Date().addingTimeInterval(1.2))
+
+    var allOK = true
+    func report(_ name: String, expectVisible: Bool, _ result: (captured: Bool, opaque: Int)) {
+        let ok = result.captured == expectVisible
+        if !ok { allOK = false }
+        print("\(ok ? "PASS" : "FAIL") \(name): \(result.captured ? "녹화에 보임" : "녹화에서 빠짐") (불투명 \(result.opaque))")
+    }
+    for (name, window) in windows {
+        let result = probeCapture(windowID: window.windowNumber,
+                                  to: outDir.appendingPathComponent("\(window.windowNumber).png"))
+        report(name, expectVisible: window === control, result)
+    }
+
+    // 메뉴(우클릭·팝업 버튼): 추적 중에만 존재하므로 타이머로 찍는다.
+    let menu = NSMenu()
+    menu.addItem(withTitle: "메뉴 항목: 대본 제목이 보이면 안 됨", action: nil, keyEquivalent: "")
+    menu.addItem(withTitle: "두 번째 항목", action: nil, keyEquivalent: "")
+    let timer = Timer(timeInterval: 0.6, repeats: false) { _ in
+        let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        let popupLevel = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        let known = Set(windows.map { $0.1.windowNumber })
+        let menus = infos.filter {
+            ($0[kCGWindowOwnerPID as String] as? Int32) == getpid()
+                && (($0[kCGWindowLayer as String] as? Int) ?? 0) >= popupLevel
+                && !known.contains(($0[kCGWindowNumber as String] as? Int) ?? -1)
+        }
+        if menus.isEmpty { print("FAIL 메뉴: 메뉴 창을 찾지 못함"); allOK = false }
+        for info in menus {
+            let id = info[kCGWindowNumber as String] as? Int ?? 0
+            report("메뉴(id \(id))", expectVisible: false,
+                   probeCapture(windowID: id, to: outDir.appendingPathComponent("menu-\(id).png")))
+        }
+        menu.cancelTracking()
+    }
+    RunLoop.main.add(timer, forMode: .common)
+    menu.popUp(positioning: nil, at: NSPoint(x: visible.midX, y: visible.midY), in: nil)
+
+    windows.forEach { $0.1.orderOut(nil) }
+    windows.removeAll()
+    print(allOK ? "PASS 스텔스 실측" : "FAIL 스텔스 실측")
+    return allOK ? 0 : 1
+}
+
 // MARK: - Main
+if CommandLine.arguments.contains("--stealth-probe") {
+    exit(runStealthProbe())
+}
 if CommandLine.arguments.contains("--selftest") {
     _ = NSApplication.shared   // AppKit 뷰 생성에 필요
     runInlineMarkdownSelfTest()
